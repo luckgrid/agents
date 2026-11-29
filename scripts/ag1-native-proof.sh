@@ -176,6 +176,11 @@ def parse_c_string_argv(line: str):
         args.append("".join(buf))
         while i < n and line[i] in " \t\n":
             i += 1
+        # strace truncates long strings as: "prefix"...
+        if i + 3 <= n and line[i : i + 3] == "...":
+            i += 3
+            while i < n and line[i] in " \t\n":
+                i += 1
         if i < n and line[i] == ",":
             i += 1
             continue
