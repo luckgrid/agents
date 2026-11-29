@@ -37,4 +37,4 @@ The skills CLI's test results (1.7.6, 2026-11-10), Groundwork's read of its code
 
 ## What installing doesn't prove
 
-A skill that installs is not a workflow that works. Cell S1 of Workbench's step F1 is the runtime check: each harness lists the skills, a skill turned off is hidden, and a namespaced skill loads its base rules.
+A skill that installs is not a workflow that works. Cell S1 of Workbench's step F1 is the runtime check: each harness lists the skills and explicitly invoked namespaced skills load their base rules. Check 6 is the description-only Explicit-only convention for the four Workbench role skills, not a harness-enforced hiding test (Workstation #124). The remaining owner-window checks and the evidence cutoff are recorded in the [U16 / Cell S1 record](../records/2026-11-28-u16-cell-s1-reconciliation.md).

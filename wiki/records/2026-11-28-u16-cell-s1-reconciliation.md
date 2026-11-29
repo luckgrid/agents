@@ -17,6 +17,8 @@ Close the Agents STATE claim that U16 and Cell S1 were still pending after the f
 
 ## What was checked
 
+This record preserves the evidence cutoff of the original reconciliation commit. The runtime observations below come from the guest and owner records; they are not a new cloud-side runtime test.
+
 | Item | Result |
 | --- | --- |
 | Agents tip | `7c8b698aa95b53bd106c64cd61ccacee8cf80cc4` (#33) on `main` / `develop` / `origin/main` as last fetched |
@@ -53,6 +55,6 @@ None beyond aligning this repository's STATE, guest-install architecture page an
 ## What's next
 
 - Owner evidence-window for Cell S1 checks 5, 8 and Codex 3/6.
-- Optional check 10 worker-half in a non-operator session.
+- Check 10 worker-half in a non-operator session remained outstanding at this record's cutoff.
 - P11 contract acceptance or amendment, AG1.2 digest-parity adoption, checker cutover and Moon admission remain separate owner gates.
 - Any new Agents pin is a separate owner action.

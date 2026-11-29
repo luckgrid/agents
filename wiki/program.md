@@ -261,7 +261,7 @@ Replaces `grill-me` and `grilling`, and adds what `grill-with-docs` does. Modes:
 
 **Learns from:** mattpocock/skills `grilling`, `grill-me`, `grill-with-docs` and `domain-modeling`; obra/superpowers `brainstorming`. It comes after `wiki`, since its docs mode writes through `wiki`'s conventions.
 
-**Status (2026-11-24):** merged source on `main` via [#25](https://github.com/luckgrid/agents/pull/25) (`skills/grill/` with modes `grill`, `with-docs`, `choices`). Not pinned, not guest-installed. See [session](records/2026-11-24-grill-module.md).
+**Status (2026-11-28):** merged source on `main` via [#25](https://github.com/luckgrid/agents/pull/25) (`skills/grill/` with modes `grill`, `with-docs`, `choices`); pinned and guest-installed via U16, not a separate workflow admission. See [session](records/2026-11-24-grill-module.md) and [STATE](records/STATE.md).
 
 ## M6: `design-system`
 
