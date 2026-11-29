@@ -224,14 +224,19 @@ pub fn lexists(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok()
 }
 
+/// True when the environment key begins with the ASCII bytes `GIT_`
+/// (matches shell `k.startswith("GIT_")` on the raw key, including
+/// non-UTF-8 suffixes after that prefix).
+pub fn os_key_has_git_prefix(key: &std::ffi::OsStr) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    key.as_bytes().starts_with(b"GIT_")
+}
+
 /// Process environment with `GIT_*` keys removed (OsString-safe; no UTF-8 panic).
 /// Matches `scripts/check.sh` stripping `GIT_` before probing Git.
 pub fn env_without_git_prefix() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
     std::env::vars_os()
-        .filter(|(k, _)| match k.to_str() {
-            Some(s) => !s.starts_with("GIT_"),
-            None => true,
-        })
+        .filter(|(k, _)| !os_key_has_git_prefix(k))
         .collect()
 }
 
@@ -247,13 +252,35 @@ pub fn git_timed_out() -> String {
     "git did not run: Command 'git' timed out after 60 seconds".into()
 }
 
-/// Run `cmd` with a 60s deadline; kill and reap on timeout. Stdin is null;
-/// stdout/stderr are captured. Launch failures use [`git_did_not_run`].
+/// Wait for a pipe-reader channel until `deadline`, else timeout.
+fn recv_until(
+    rx: &std::sync::mpsc::Receiver<Vec<u8>>,
+    deadline: std::time::Instant,
+) -> Result<Vec<u8>, String> {
+    use std::sync::mpsc::TryRecvError;
+    use std::time::Duration;
+    loop {
+        match rx.try_recv() {
+            Ok(buf) => return Ok(buf),
+            Err(TryRecvError::Disconnected) => return Ok(Vec::new()),
+            Err(TryRecvError::Empty) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(git_timed_out());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+
+/// Run `cmd` with a 60s deadline covering process wait **and** stdout/stderr
+/// capture; kill and reap on timeout. Launch failures use [`git_did_not_run`].
 pub fn run_command_timeout_60s(
     mut cmd: std::process::Command,
 ) -> Result<std::process::Output, String> {
     use std::io::Read;
     use std::process::Stdio;
+    use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
     cmd.stdin(Stdio::null())
@@ -268,15 +295,17 @@ pub fn run_command_timeout_60s(
         .stderr
         .take()
         .ok_or_else(|| "git did not run: missing stderr pipe".to_string())?;
-    let out_thr = std::thread::spawn(move || {
+    let (tx_out, rx_out) = mpsc::channel();
+    let (tx_err, rx_err) = mpsc::channel();
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = stdout.read_to_end(&mut buf);
-        buf
+        let _ = tx_out.send(buf);
     });
-    let err_thr = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = stderr.read_to_end(&mut buf);
-        buf
+        let _ = tx_err.send(buf);
     });
     let deadline = Instant::now() + Duration::from_secs(60);
     let status = loop {
@@ -286,8 +315,6 @@ pub fn run_command_timeout_60s(
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait(); // reap
-                    let _ = out_thr.join();
-                    let _ = err_thr.join();
                     return Err(git_timed_out());
                 }
                 std::thread::sleep(Duration::from_millis(20));
@@ -295,14 +322,13 @@ pub fn run_command_timeout_60s(
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = out_thr.join();
-                let _ = err_thr.join();
                 return Err(git_did_not_run(&e));
             }
         }
     };
-    let stdout = out_thr.join().unwrap_or_default();
-    let stderr = err_thr.join().unwrap_or_default();
+    // Same overall deadline applies to draining pipes (wrapper can hold them open).
+    let stdout = recv_until(&rx_out, deadline)?;
+    let stderr = recv_until(&rx_err, deadline)?;
     Ok(std::process::Output {
         status,
         stdout,
@@ -312,8 +338,10 @@ pub fn run_command_timeout_60s(
 
 #[cfg(test)]
 mod git_launch_tests {
-    use super::git_did_not_run;
+    use super::{git_did_not_run, os_key_has_git_prefix};
+    use std::ffi::OsStr;
     use std::io::{Error, ErrorKind};
+    use std::os::unix::ffi::OsStringExt;
 
     #[test]
     fn missing_git_matches_shell_errno_form() {
@@ -322,5 +350,13 @@ mod git_launch_tests {
             git_did_not_run(&err),
             "git did not run: [Errno 2] No such file or directory: 'git'"
         );
+    }
+
+    #[test]
+    fn git_prefix_matches_raw_bytes_including_non_utf8_suffix() {
+        assert!(os_key_has_git_prefix(OsStr::new("GIT_INDEX_FILE")));
+        assert!(!os_key_has_git_prefix(OsStr::new("PATH")));
+        let weird = std::ffi::OsString::from_vec(b"GIT_\xff".to_vec());
+        assert!(os_key_has_git_prefix(&weird));
     }
 }

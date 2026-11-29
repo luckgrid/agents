@@ -135,29 +135,57 @@ if grep -E 'execve\("[^"]*check\.sh"' "$trace" >/dev/null; then
   echo "FAIL: strace saw check.sh exec under --engine native" >&2
   exit 1
 fi
-# Git execve must only use init|add|rev-parse|ls-files as the first real arg after options
-# (best-effort: reject obvious unexpected subcommands if present).
-if grep -E 'execve\("([^"]*/)?git"' "$trace" >/dev/null; then
-  bad_git="$(
-    grep -E 'execve\("([^"]*/)?git"' "$trace" \
-      | grep -vE 'execve\("([^"]*/)?git".*"(init|add|rev-parse|ls-files)"' \
-      || true
-  )"
-  # strace lines vary; also accept -C / -c before subcommand by checking the line contains one of the four
-  if [[ -n "$bad_git" ]]; then
-    filtered="$(
-      printf '%s\n' "$bad_git" \
-        | grep -vE '"(init|add|rev-parse|ls-files)"' \
-        || true
-    )"
-    if [[ -n "$filtered" ]]; then
-      echo "FAIL: strace saw git exec without allowed subcommand:" >&2
-      echo "$filtered" | head -10 >&2
-      exit 1
-    fi
-  fi
-fi
-echo "pass strace: no python3/check.sh; git subcommands constrained"
+# Git execve argv must match one of the four allowed vectors exactly (path after -C free).
+# folder:  git -C <root> -c core.fsmonitor=false rev-parse --show-toplevel
+#          git -C <root> -c core.fsmonitor=false ls-files -z -- .gitmodules
+# selftest: git -C <r> init -q --template=
+#           git -C <r> add -f -- .gitmodules
+python3 - "$trace" <<'PY'
+import re, sys
+trace = open(sys.argv[1], errors="replace").read().splitlines()
+pat = re.compile(r'execve\("([^"]*/)?git",\s*\[(.*?)\],')
+allowed = []
+bad = []
+for line in trace:
+    m = pat.search(line)
+    if not m:
+        continue
+    # Parse C-string argv list: "a", "b", ...
+    args = re.findall(r'"((?:\\.|[^"\\])*)"', m.group(2))
+    args = [a.encode("utf-8").decode("unicode_escape") for a in args]
+    if not args:
+        bad.append(line)
+        continue
+    # Drop argv0
+    a = args[1:]
+    ok = False
+    if len(a) >= 5 and a[0] == "-C" and a[2] == "-c" and a[3] == "core.fsmonitor=false":
+        rest = a[4:]
+        if rest == ["rev-parse", "--show-toplevel"]:
+            ok = True
+        elif rest == ["ls-files", "-z", "--", ".gitmodules"]:
+            ok = True
+    if len(a) >= 2 and a[0] == "-C":
+        rest = a[2:]
+        if rest == ["init", "-q", "--template="]:
+            ok = True
+        elif rest == ["add", "-f", "--", ".gitmodules"]:
+            ok = True
+    if ok:
+        allowed.append(args)
+    else:
+        bad.append(" ".join(args) if args else line)
+if bad:
+    print("FAIL: strace git argv not in allowed set:", file=sys.stderr)
+    for b in bad[:10]:
+        print(b, file=sys.stderr)
+    sys.exit(1)
+if not allowed:
+    print("FAIL: strace recorded no git execve (expected probes/fixtures)", file=sys.stderr)
+    sys.exit(1)
+print(f"pass strace git argv: {len(allowed)} allowed call(s)")
+PY
+echo "pass strace: no python3/check.sh; git argv vectors constrained"
 
 # PATH containing the binary and git only (no python3): native self-test must still pass.
 proof_path="$(mktemp -d)"
