@@ -142,39 +142,79 @@ fi
 #           git -C <r> add -f -- .gitmodules
 python3 - "$trace" <<'PY'
 import re, sys
-trace = open(sys.argv[1], errors="replace").read().splitlines()
-pat = re.compile(r'execve\("([^"]*/)?git",\s*\[(.*?)\],')
-allowed = []
-bad = []
-for line in trace:
-    m = pat.search(line)
+
+def parse_c_string_argv(line: str):
+    """Extract argv after execve(\"…git\", [ … ], by parsing quotes first."""
+    m = re.search(r'execve\("([^"]*/)?git",\s*\[', line)
     if not m:
-        continue
-    # Parse C-string argv list: "a", "b", ...
-    args = re.findall(r'"((?:\\.|[^"\\])*)"', m.group(2))
-    args = [a.encode("utf-8").decode("unicode_escape") for a in args]
+        return None
+    i = m.end()
+    args = []
+    n = len(line)
+    while i < n:
+        while i < n and line[i] in " \t\n":
+            i += 1
+        if i < n and line[i] == "]":
+            return args
+        if i >= n or line[i] != '"':
+            return None
+        i += 1
+        buf = []
+        while i < n:
+            ch = line[i]
+            if ch == "\\" and i + 1 < n:
+                buf.append(line[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                i += 1
+                break
+            buf.append(ch)
+            i += 1
+        else:
+            return None
+        args.append("".join(buf))
+        while i < n and line[i] in " \t\n":
+            i += 1
+        if i < n and line[i] == ",":
+            i += 1
+            continue
+        if i < n and line[i] == "]":
+            return args
+        return None
+    return None
+
+def allowed_argv(args):
     if not args:
-        bad.append(line)
-        continue
-    # Drop argv0
-    a = args[1:]
-    ok = False
+        return False
+    a = args[1:]  # drop argv0
     if len(a) >= 5 and a[0] == "-C" and a[2] == "-c" and a[3] == "core.fsmonitor=false":
         rest = a[4:]
         if rest == ["rev-parse", "--show-toplevel"]:
-            ok = True
-        elif rest == ["ls-files", "-z", "--", ".gitmodules"]:
-            ok = True
+            return True
+        if rest == ["ls-files", "-z", "--", ".gitmodules"]:
+            return True
     if len(a) >= 2 and a[0] == "-C":
         rest = a[2:]
         if rest == ["init", "-q", "--template="]:
-            ok = True
-        elif rest == ["add", "-f", "--", ".gitmodules"]:
-            ok = True
-    if ok:
+            return True
+        if rest == ["add", "-f", "--", ".gitmodules"]:
+            return True
+    return False
+
+trace = open(sys.argv[1], errors="replace").read().splitlines()
+allowed = []
+bad = []
+for line in trace:
+    if "execve(" not in line or "git" not in line:
+        continue
+    args = parse_c_string_argv(line)
+    if args is None:
+        continue
+    if allowed_argv(args):
         allowed.append(args)
     else:
-        bad.append(" ".join(args) if args else line)
+        bad.append(" ".join(args))
 if bad:
     print("FAIL: strace git argv not in allowed set:", file=sys.stderr)
     for b in bad[:10]:
