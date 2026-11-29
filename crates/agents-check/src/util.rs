@@ -223,3 +223,104 @@ pub fn path_is_under(resolved: &str, base: &str) -> bool {
 pub fn lexists(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok()
 }
+
+/// Process environment with `GIT_*` keys removed (OsString-safe; no UTF-8 panic).
+/// Matches `scripts/check.sh` stripping `GIT_` before probing Git.
+pub fn env_without_git_prefix() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    std::env::vars_os()
+        .filter(|(k, _)| match k.to_str() {
+            Some(s) => !s.starts_with("GIT_"),
+            None => true,
+        })
+        .collect()
+}
+
+/// Shell-parity launch / timeout diagnostic for a failed Git subprocess.
+pub fn git_did_not_run(err: &std::io::Error) -> String {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        return "git did not run: [Errno 2] No such file or directory: 'git'".into();
+    }
+    format!("git did not run: {err}")
+}
+
+pub fn git_timed_out() -> String {
+    "git did not run: Command 'git' timed out after 60 seconds".into()
+}
+
+/// Run `cmd` with a 60s deadline; kill and reap on timeout. Stdin is null;
+/// stdout/stderr are captured. Launch failures use [`git_did_not_run`].
+pub fn run_command_timeout_60s(
+    mut cmd: std::process::Command,
+) -> Result<std::process::Output, String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| git_did_not_run(&e))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "git did not run: missing stdout pipe".to_string())?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "git did not run: missing stderr pipe".to_string())?;
+    let out_thr = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let err_thr = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait(); // reap
+                    let _ = out_thr.join();
+                    let _ = err_thr.join();
+                    return Err(git_timed_out());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_thr.join();
+                let _ = err_thr.join();
+                return Err(git_did_not_run(&e));
+            }
+        }
+    };
+    let stdout = out_thr.join().unwrap_or_default();
+    let stderr = err_thr.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+#[cfg(test)]
+mod git_launch_tests {
+    use super::git_did_not_run;
+    use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn missing_git_matches_shell_errno_form() {
+        let err = Error::new(ErrorKind::NotFound, "ignored");
+        assert_eq!(
+            git_did_not_run(&err),
+            "git did not run: [Errno 2] No such file or directory: 'git'"
+        );
+    }
+}

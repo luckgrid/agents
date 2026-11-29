@@ -3,7 +3,9 @@
 use crate::folder::check_folder;
 use crate::markdown::tables;
 use crate::skill::check_skill;
-use crate::util::{MAX_LINES, NAMESPACES};
+use crate::util::{
+    env_without_git_prefix, run_command_timeout_60s, MAX_LINES, NAMESPACES,
+};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fs;
@@ -563,9 +565,8 @@ pub fn self_test(root: &Path) -> i32 {
 
         let r = gitmodules_root("empty-tracked", Some(""), false);
         // Ignore user Git config excludes that may hide .gitmodules; add forcibly.
-        let mut git_env: Vec<(String, String)> = std::env::vars()
-            .filter(|(k, _)| !k.starts_with("GIT_"))
-            .collect();
+        // Fixture-only argv: init -q --template= | add -f -- .gitmodules (60s bound).
+        let mut git_env = env_without_git_prefix();
         git_env.push(("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()));
         git_env.push(("GIT_CONFIG_NOSYSTEM".into(), "1".into()));
         let mut git_ok = true;
@@ -574,12 +575,12 @@ pub fn self_test(root: &Path) -> i32 {
             vec!["add", "-f", "--", ".gitmodules"],
         ] {
             let mut cmd = std::process::Command::new("git");
-            cmd.arg("-C").arg(&r).args(&argv).stdin(std::process::Stdio::null());
+            cmd.arg("-C").arg(&r).args(&argv);
             cmd.env_clear();
             for (k, v) in &git_env {
                 cmd.env(k, v);
             }
-            match cmd.output() {
+            match run_command_timeout_60s(cmd) {
                 Ok(out) if out.status.success() => {}
                 Ok(out) => {
                     let err = String::from_utf8_lossy(&out.stderr);

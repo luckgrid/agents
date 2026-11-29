@@ -1,10 +1,12 @@
 //! Skills-folder validation and root leftover checks.
 
 use crate::skill::check_skill;
-use crate::util::{lexists, shown};
+use crate::util::{
+    env_without_git_prefix, lexists, run_command_timeout_60s, shown,
+};
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 /// Whether the Git repository whose top level is `root` tracks `name`:
 /// `Ok(true)` / `Ok(false)`, or `Err(detail)` when that can't be told.
@@ -16,10 +18,9 @@ fn git_tracks(root: &Path, name: &str) -> Result<bool, String> {
         return Ok(false);
     }
 
-    let git_env: Vec<(String, String)> = std::env::vars()
-        .filter(|(k, _)| !k.starts_with("GIT_"))
-        .collect();
+    let git_env = env_without_git_prefix();
 
+    // Allowed probe argv only: rev-parse --show-toplevel | ls-files -z -- <name>
     let run_git = |argv: &[&str]| -> Result<std::process::Output, String> {
         let mut cmd = Command::new("git");
         cmd.arg("-C")
@@ -27,15 +28,11 @@ fn git_tracks(root: &Path, name: &str) -> Result<bool, String> {
             .arg("-c")
             .arg("core.fsmonitor=false")
             .args(argv)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
             .env_clear();
         for (k, v) in &git_env {
             cmd.env(k, v);
         }
-        cmd.output()
-            .map_err(|e| format!("git did not run: {e}"))
+        run_command_timeout_60s(cmd)
     };
 
     let top = run_git(&["rev-parse", "--show-toplevel"])?;
@@ -48,9 +45,7 @@ fn git_tracks(root: &Path, name: &str) -> Result<bool, String> {
         ));
     }
     let top_path = PathBuf::from(String::from_utf8_lossy(&top.stdout).trim());
-    let top_real = top_path
-        .canonicalize()
-        .unwrap_or(top_path);
+    let top_real = top_path.canonicalize().unwrap_or(top_path);
     let root_real = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     if top_real != root_real {
         return Err("the repository's top level is not the checked root".into());
@@ -73,12 +68,18 @@ fn git_tracks(root: &Path, name: &str) -> Result<bool, String> {
 /// Absent is fine, and so is an empty untracked placeholder: a zero-length
 /// file, or the zero-size character device a sandbox binds over a path it
 /// hides. The file is only stat'ed, never opened. Matches `scripts/check.sh`.
+/// Metadata failures other than absence fail closed (shell only swallows
+/// FileNotFoundError).
 fn gitmodules_problem(root: &Path) -> Option<String> {
     let path = root.join(".gitmodules");
     let meta = match std::fs::symlink_metadata(&path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(_) => return None,
+        Err(e) => {
+            return Some(format!(
+                ".gitmodules: can't tell whether it is an empty placeholder ({e})"
+            ));
+        }
     };
     let ft = meta.file_type();
     let ok_type = ft.is_file() || ft.is_char_device();
@@ -164,4 +165,34 @@ pub fn check_folder(
         }
     }
     (errors, warnings, count)
+}
+
+#[cfg(test)]
+mod regression {
+    use super::gitmodules_problem;
+    use std::fs;
+    use std::path::PathBuf;
+
+    #[test]
+    fn gitmodules_metadata_enotdir_fails_closed() {
+        let tmp = std::env::temp_dir().join(format!(
+            "agents-check-meta-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let file_root = tmp.join("not-a-dir");
+        fs::write(&file_root, b"x").unwrap();
+        // path components after a file yield ENOTDIR / NotADirectory on lookup
+        let bogus = PathBuf::from(format!("{}/.gitmodules", file_root.display()));
+        // Validate through leftover_root that cannot be lstat'ed as a file under a file
+        let problem = gitmodules_problem(&file_root);
+        // file_root/.gitmodules: parent is a file → metadata error, not absence
+        assert!(
+            problem.as_ref().is_some_and(|p| p.contains("can't tell whether it is an empty placeholder")),
+            "expected fail-closed metadata error, got {problem:?} (path {})",
+            bogus.display()
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }
