@@ -35,3 +35,4 @@ The modular rewrite's [review and corrections](2026-11-14-modular-rewrite/review
 - [2026-11-24-autonomous-workflow-contracts.md](2026-11-24-autonomous-workflow-contracts.md): proposed portable coordination, PR-independent delivery, lifecycle hooks, provenance and harness-neutral continuity research.
 - [2026-11-24-merge-batch.md](2026-11-24-merge-batch.md): owner-authorized squash landing of #23, #25, #27 and #26 — published, landed and squash SHAs, branch fixes, checks; source only.
 - [2026-11-28-u16-cell-s1-reconciliation.md](2026-11-28-u16-cell-s1-reconciliation.md): first pin `44f44ca…` installed (U16); Claude/Cursor Cell S1 harness proof; owner-window checks still open; source tip ≠ pin ≠ install ≠ admission.
+- [2026-11-30-agent-workspace-interaction/](2026-11-30-agent-workspace-interaction/README.md): owner-directed operator, scratchpad and optional dashboard discovery; portable workflow patterns, source survey and staged Workbench experiments (proposed).
