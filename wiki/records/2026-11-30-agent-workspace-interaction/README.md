@@ -1,0 +1,9 @@
+# Agent workspace interaction patterns
+
+Research episode beginning 2026-11-30. These pages are proposals, not installed skills, approved runtime contracts or changes to existing session policy.
+
+- [Session record](session.md): owner intent, relationship to earlier work, boundaries and open decisions.
+- [Workflow patterns](patterns.md): portable methods, scratchpad synchronization, operator coordination, dashboard and example scenarios.
+- [Source survey and experiments](research.md): upstream tools, candidate capabilities, staged proof and Workstation handoff.
+
+See [STATE](../STATE.md) for repository status. The earlier [Control / Record / Audit proposal](../../architecture/control-record-audit.md), [Conduct/session migration](../../architecture/conduct-session-migration.md) and [autonomous workflow contracts](../2026-11-24-autonomous-workflow-contracts.md) remain distinct; this episode does not amend them.
