@@ -252,17 +252,23 @@ pub fn git_timed_out() -> String {
     "git did not run: Command 'git' timed out after 60 seconds".into()
 }
 
-/// Wait for a pipe-reader channel until `deadline`, else timeout.
+type PipeResult = Result<Vec<u8>, String>;
+
+/// Wait for a pipe-reader result until `deadline`.
+/// Disconnected without a sent value is incomplete capture (not silent empty).
 fn recv_until(
-    rx: &std::sync::mpsc::Receiver<Vec<u8>>,
+    rx: &std::sync::mpsc::Receiver<PipeResult>,
     deadline: std::time::Instant,
 ) -> Result<Vec<u8>, String> {
     use std::sync::mpsc::TryRecvError;
     use std::time::Duration;
     loop {
         match rx.try_recv() {
-            Ok(buf) => return Ok(buf),
-            Err(TryRecvError::Disconnected) => return Ok(Vec::new()),
+            Ok(Ok(buf)) => return Ok(buf),
+            Ok(Err(e)) => return Err(e),
+            Err(TryRecvError::Disconnected) => {
+                return Err("git did not run: pipe capture incomplete".into());
+            }
             Err(TryRecvError::Empty) => {
                 if std::time::Instant::now() >= deadline {
                     return Err(git_timed_out());
@@ -273,20 +279,45 @@ fn recv_until(
     }
 }
 
+extern "C" {
+    fn setpgid(pid: Pid, pgid: Pid) -> i32;
+    fn kill(pid: Pid, sig: i32) -> i32;
+}
+type Pid = i32;
+
+fn kill_process_group(child_pid: u32) {
+    let pgid = child_pid as i32;
+    unsafe {
+        let _ = kill(-pgid, 9); // SIGKILL process group
+    }
+}
+
 /// Run `cmd` with a 60s deadline covering process wait **and** stdout/stderr
-/// capture; kill and reap on timeout. Launch failures use [`git_did_not_run`].
+/// capture; kill the process group and join readers on timeout. Capture I/O
+/// errors propagate. Launch failures use [`git_did_not_run`].
 pub fn run_command_timeout_60s(
     mut cmd: std::process::Command,
 ) -> Result<std::process::Output, String> {
     use std::io::Read;
-    use std::process::Stdio;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Stdio, ExitStatus};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // New process group so timeout can reap descendants holding pipe writers.
+    unsafe {
+        cmd.pre_exec(|| {
+            if setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
     let mut child = cmd.spawn().map_err(|e| git_did_not_run(&e))?;
+    let child_pid = child.id();
     let mut stdout = child
         .stdout
         .take()
@@ -295,40 +326,62 @@ pub fn run_command_timeout_60s(
         .stderr
         .take()
         .ok_or_else(|| "git did not run: missing stderr pipe".to_string())?;
-    let (tx_out, rx_out) = mpsc::channel();
-    let (tx_err, rx_err) = mpsc::channel();
+    let (tx_out, rx_out) = mpsc::channel::<PipeResult>();
+    let (tx_err, rx_err) = mpsc::channel::<PipeResult>();
     std::thread::spawn(move || {
         let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
-        let _ = tx_out.send(buf);
+        let res = stdout
+            .read_to_end(&mut buf)
+            .map(|_| buf)
+            .map_err(|e| format!("git did not run: stdout capture failed: {e}"));
+        let _ = tx_out.send(res);
     });
     std::thread::spawn(move || {
         let mut buf = Vec::new();
-        let _ = stderr.read_to_end(&mut buf);
-        let _ = tx_err.send(buf);
+        let res = stderr
+            .read_to_end(&mut buf)
+            .map(|_| buf)
+            .map_err(|e| format!("git did not run: stderr capture failed: {e}"));
+        let _ = tx_err.send(res);
     });
     let deadline = Instant::now() + Duration::from_secs(60);
-    let status = loop {
+    let mut status: Option<ExitStatus> = None;
+    let mut timed_out = false;
+    loop {
         match child.try_wait() {
-            Ok(Some(status)) => break status,
+            Ok(Some(s)) => {
+                status = Some(s);
+                break;
+            }
             Ok(None) => {
                 if Instant::now() >= deadline {
+                    kill_process_group(child_pid);
                     let _ = child.kill();
-                    let _ = child.wait(); // reap
-                    return Err(git_timed_out());
+                    let _ = child.wait();
+                    timed_out = true;
+                    break;
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
             Err(e) => {
+                kill_process_group(child_pid);
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = recv_until(&rx_out, deadline);
+                let _ = recv_until(&rx_err, deadline);
                 return Err(git_did_not_run(&e));
             }
         }
-    };
-    // Same overall deadline applies to draining pipes (wrapper can hold them open).
-    let stdout = recv_until(&rx_out, deadline)?;
-    let stderr = recv_until(&rx_err, deadline)?;
+    }
+    // Join readers under the same deadline (killpg should release descendant writers).
+    let out_res = recv_until(&rx_out, deadline);
+    let err_res = recv_until(&rx_err, deadline);
+    if timed_out {
+        return Err(git_timed_out());
+    }
+    let stdout = out_res?;
+    let stderr = err_res?;
+    let status = status.ok_or_else(|| "git did not run: missing exit status".to_string())?;
     Ok(std::process::Output {
         status,
         stdout,

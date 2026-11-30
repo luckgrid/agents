@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # Prove --engine native does not exec check.sh or python3 for validation.
-# Uses strace when available; also greps the native call path in source.
-# Git subprocesses are allowed only at the shell-parity gitmodules call sites:
-#   folder.rs  — git -C <root> -c core.fsmonitor=false rev-parse|ls-files
-#   selftest.rs — fixture-only git -C <r> init|add
+# Git subprocesses are allowed only at shell-parity gitmodules call sites.
+# AG-R6/R7: complete strace tokens (-s), exact successful git identity+argv coverage,
+# execve+execveat; reject truncated/unresolved/unexpected records.
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
@@ -13,8 +12,14 @@ if [[ ! -x "$bin" ]]; then
   echo "FAIL: missing $bin (cargo build -p agents-check)" >&2
   exit 1
 fi
+bin_real="$(realpath "$bin")"
+git_bin="$(command -v git)"
+if [[ -z "$git_bin" || ! -x "$git_bin" ]]; then
+  echo "FAIL: git not found on host PATH" >&2
+  exit 1
+fi
+git_real="$(realpath "$git_bin")"
 
-# Source-level: native arm must call run_native, not run_baseline.
 if ! grep -q 'Engine::Native' "$root/crates/agents-check/src/main.rs"; then
   echo "FAIL: Engine::Native missing from main.rs" >&2
   exit 1
@@ -34,10 +39,6 @@ src_mods=(
   "$root/crates/agents-check/src/selftest.rs"
 )
 
-# Spawn policy:
-# - util.rs may type-mention std::process::Command for the shared 60s helper, but must not Command::new / python3
-# - folder.rs / selftest.rs may Command::new("git") only
-# - all other scanned modules: no Command / python3
 for f in "${src_mods[@]}"; do
   base="$(basename "$f")"
   if [[ "$base" == "util.rs" ]]; then
@@ -58,10 +59,8 @@ for f in "${src_mods[@]}"; do
     fi
     continue
   fi
-  # folder/selftest: any Command::new must be git; python3 forbidden; use/type mentions OK
   if grep -nE 'python3' "$f" >/dev/null 2>&1; then
-    echo "FAIL: python3 in $base:" >&2
-    grep -nE 'python3' "$f" >&2 || true
+    echo "FAIL: python3 in $base" >&2
     exit 1
   fi
   news="$(grep -nE 'Command::new' "$f" 2>/dev/null || true)"
@@ -73,175 +72,244 @@ for f in "${src_mods[@]}"; do
   fi
 done
 
-# folder.rs: only rev-parse --show-toplevel and ls-files -z -- <name> via run_git
 folder="$root/crates/agents-check/src/folder.rs"
-if ! grep -q 'run_git(&\["rev-parse", "--show-toplevel"\])' "$folder"; then
-  echo "FAIL: folder.rs missing allowed rev-parse probe call" >&2
-  exit 1
-fi
-if ! grep -q 'run_git(&\["ls-files", "-z", "--", name\])' "$folder"; then
-  echo "FAIL: folder.rs missing allowed ls-files probe call" >&2
-  exit 1
-fi
-# No other run_git( call sites
-rg_count="$(grep -c 'run_git(&' "$folder" || true)"
-if [[ "$rg_count" -ne 2 ]]; then
-  echo "FAIL: folder.rs expected exactly 2 run_git( call sites, got $rg_count" >&2
-  exit 1
-fi
-
-# selftest.rs: fixture-only init and add argument vectors
 selftest="$root/crates/agents-check/src/selftest.rs"
-if ! grep -q 'vec!\["init", "-q", "--template="\]' "$selftest"; then
-  echo "FAIL: selftest.rs missing fixture git init argv" >&2
-  exit 1
-fi
-if ! grep -q 'vec!\["add", "-f", "--", ".gitmodules"\]' "$selftest"; then
-  echo "FAIL: selftest.rs missing fixture git add argv" >&2
-  exit 1
-fi
-# Exactly one Command::new("git") in selftest (fixture setup loop)
-st_git="$(grep -c 'Command::new("git")' "$selftest" || true)"
-if [[ "$st_git" -ne 1 ]]; then
-  echo "FAIL: selftest.rs expected exactly 1 Command::new(\"git\"), got $st_git" >&2
-  exit 1
-fi
-# Exactly one Command::new("git") in folder.rs
-fd_git="$(grep -c 'Command::new("git")' "$folder" || true)"
-if [[ "$fd_git" -ne 1 ]]; then
-  echo "FAIL: folder.rs expected exactly 1 Command::new(\"git\"), got $fd_git" >&2
-  exit 1
-fi
-
+grep -q 'run_git(&\["rev-parse", "--show-toplevel"\])' "$folder"
+grep -q 'run_git(&\["ls-files", "-z", "--", name\])' "$folder"
+test "$(grep -c 'run_git(&' "$folder")" -eq 2
+grep -q 'vec!\["init", "-q", "--template="\]' "$selftest"
+grep -q 'vec!\["add", "-f", "--", ".gitmodules"\]' "$selftest"
+test "$(grep -c 'Command::new("git")' "$selftest")" -eq 1
+test "$(grep -c 'Command::new("git")' "$folder")" -eq 1
 echo "pass source: git only at folder probe + selftest fixture sites/argv"
 
-# Runtime: strace execve while running native self-test.
 trace="$root/target/ag1-native-proof.strace"
+# Large -s avoids argv truncation (AG-R6: prefer collection over parser growth).
 set +e
-strace -f -o "$trace" -e trace=execve \
-  env AGENTS_CHECK_ROOT="$root" "$bin" --engine native --self-test >/dev/null 2>&1
+AGENTS_CHECK_ROOT="$root" strace -f -s 65536 -o "$trace" -e trace=execve,execveat \
+  "$bin" --engine native --self-test >/dev/null 2>&1
 ec=$?
 set -e
 if [[ "$ec" -ne 0 ]]; then
   echo "FAIL: native --self-test exited $ec under strace" >&2
   exit 1
 fi
-if grep -E 'execve\("([^"]*/)?python3"' "$trace" >/dev/null; then
-  echo "FAIL: strace saw python3 exec under --engine native" >&2
-  grep -E 'execve\("([^"]*/)?python3"' "$trace" | head -5 >&2 || true
-  exit 1
-fi
-if grep -E 'execve\("[^"]*check\.sh"' "$trace" >/dev/null; then
-  echo "FAIL: strace saw check.sh exec under --engine native" >&2
-  exit 1
-fi
-# Git execve argv must match one of the four allowed vectors exactly (path after -C free).
-# folder:  git -C <root> -c core.fsmonitor=false rev-parse --show-toplevel
-#          git -C <root> -c core.fsmonitor=false ls-files -z -- .gitmodules
-# selftest: git -C <r> init -q --template=
-#           git -C <r> add -f -- .gitmodules
-python3 - "$trace" <<'PY'
-import re, sys
 
-def parse_c_string_argv(line: str):
-    """Extract argv after execve(\"…git\", [ … ], by parsing quotes first."""
-    m = re.search(r'execve\("([^"]*/)?git",\s*\[', line)
-    if not m:
-        return None
-    i = m.end()
+python3 - "$trace" "$git_real" "$bin_real" <<'PY'
+import os, re, sys
+
+trace_path, git_real, bin_real = sys.argv[1:4]
+git_real = os.path.realpath(git_real)
+bin_real = os.path.realpath(bin_real)
+
+OCT = re.compile(r"^[0-7]{1,3}$")
+
+def decode_cstr(s: str) -> str:
+    out = []
+    i = 0
+    while i < len(s):
+        if s[i] == "\\" and i + 1 < len(s):
+            n = s[i + 1]
+            if n == "n":
+                out.append("\n"); i += 2; continue
+            if n == "t":
+                out.append("\t"); i += 2; continue
+            if n == "r":
+                out.append("\r"); i += 2; continue
+            if n == "\\":
+                out.append("\\"); i += 2; continue
+            if n == '"':
+                out.append('"'); i += 2; continue
+            if n in "01234567":
+                j = i + 1
+                while j < len(s) and j < i + 4 and s[j] in "01234567":
+                    j += 1
+                out.append(chr(int(s[i + 1 : j], 8))); i = j; continue
+            raise ValueError(f"unknown escape \\{n}")
+        out.append(s[i]); i += 1
+    return "".join(out)
+
+def parse_argv_list(line: str, start_idx: int):
+    """Parse C argv array starting at '['. Reject truncation (...)."""
+    if start_idx >= len(line) or line[start_idx] != "[":
+        return None, "missing ["
+    i = start_idx + 1
     args = []
     n = len(line)
     while i < n:
-        while i < n and line[i] in " \t\n":
+        while i < n and line[i] in " \t":
             i += 1
         if i < n and line[i] == "]":
-            return args
+            return args, None
         if i >= n or line[i] != '"':
-            return None
+            return None, "expected quoted argv"
         i += 1
         buf = []
         while i < n:
             ch = line[i]
             if ch == "\\" and i + 1 < n:
-                buf.append(line[i + 1])
-                i += 2
-                continue
+                buf.append("\\"); buf.append(line[i + 1]); i += 2; continue
             if ch == '"':
                 i += 1
                 break
-            buf.append(ch)
-            i += 1
+            buf.append(ch); i += 1
         else:
-            return None
-        args.append("".join(buf))
-        while i < n and line[i] in " \t\n":
+            return None, "unfinished argv string"
+        try:
+            args.append(decode_cstr("".join(buf)))
+        except ValueError as e:
+            return None, str(e)
+        while i < n and line[i] in " \t":
             i += 1
-        # strace truncates long strings as: "prefix"...
+        # AG-R6: never strip truncation; reject incomplete evidence
         if i + 3 <= n and line[i : i + 3] == "...":
-            i += 3
-            while i < n and line[i] in " \t\n":
-                i += 1
+            return None, "truncated argv token"
         if i < n and line[i] == ",":
             i += 1
             continue
         if i < n and line[i] == "]":
-            return args
-        return None
-    return None
+            return args, None
+        return None, "ambiguous argv list"
+    return None, "unfinished argv list"
 
-def allowed_argv(args):
+def classify_git_argv(args):
     if not args:
-        return False
-    a = args[1:]  # drop argv0
+        return None
+    a = args[1:]
     if len(a) >= 5 and a[0] == "-C" and a[2] == "-c" and a[3] == "core.fsmonitor=false":
         rest = a[4:]
+        root = a[1]
         if rest == ["rev-parse", "--show-toplevel"]:
-            return True
+            return ("probe-rev-parse", root)
         if rest == ["ls-files", "-z", "--", ".gitmodules"]:
-            return True
+            return ("probe-ls-files", root)
     if len(a) >= 2 and a[0] == "-C":
+        root = a[1]
         rest = a[2:]
         if rest == ["init", "-q", "--template="]:
-            return True
+            return ("fixture-init", root)
         if rest == ["add", "-f", "--", ".gitmodules"]:
-            return True
-    return False
+            return ("fixture-add", root)
+    return None
 
-trace = open(sys.argv[1], errors="replace").read().splitlines()
-allowed = []
-bad = []
-for line in trace:
-    if "execve(" not in line or "git" not in line:
+def fixture_root_ok(path: str) -> bool:
+    # Self-test fixtures live under temp_dir()/agents-check-selftest-*
+    base = os.path.basename(os.path.dirname(path)) if path.endswith(".gitmodules") else os.path.basename(path)
+    # -C root is the gitmodules-* or leftover case directory under agents-check-selftest-*
+    parts = path.split(os.sep)
+    return any(p.startswith("agents-check-selftest-") for p in parts) or path.startswith("/tmp/")
+
+EXEC_RE = re.compile(
+    r'(?P<call>execve|execveat)\("(?P<path>(?:\\.|[^"\\])*)",\s*(?P<argv>\[)'
+)
+RESULT_RE = re.compile(r'\)\s*=\s*(?P<rc>-?\d+)')
+
+lines = open(trace_path, errors="replace").read().splitlines()
+seen = {k: 0 for k in ("probe-rev-parse", "probe-ls-files", "fixture-init", "fixture-add")}
+failed_path_lookups = 0
+unexpected = []
+parse_fail = []
+
+for line in lines:
+    if "execve" not in line:
         continue
-    args = parse_c_string_argv(line)
-    if args is None:
+    m = EXEC_RE.search(line)
+    if not m:
+        # unfinished / unreadable exec record mentioning git-like paths → fail closed if looks like exec of interest
+        if re.search(r'execve(at)?\(', line) and ("git" in line or "python" in line or "check.sh" in line):
+            if "ENOENT" in line or "= -1" in line:
+                # may be truncated PATH search; still require parse of argv when path is git basename attempts
+                if re.search(r'execve(at)?\("[^"]*git"', line):
+                    # try to detect truncated: if '...' in argv region
+                    if "..." in line:
+                        parse_fail.append(("truncated-or-unparsed", line[:200]))
+                continue
+            parse_fail.append(("unparsed-exec", line[:200]))
         continue
-    if allowed_argv(args):
-        allowed.append(args)
-    else:
-        bad.append(" ".join(args))
-if bad:
-    print("FAIL: strace git argv not in allowed set:", file=sys.stderr)
-    for b in bad[:10]:
-        print(b, file=sys.stderr)
+    path_raw = m.group("path")
+    try:
+        path = decode_cstr(path_raw)
+    except ValueError as e:
+        parse_fail.append((str(e), line[:200]))
+        continue
+    args, err = parse_argv_list(line, m.start("argv"))
+    if err:
+        # PATH searches for git that fail may still be fully parsed; truncation is fatal for any git attempt
+        if err == "truncated argv token" or "git" in path or path.endswith("/git"):
+            parse_fail.append((err, line[:200]))
+        continue
+    rm = RESULT_RE.search(line[m.end():])
+    if not rm:
+        parse_fail.append(("missing-result", line[:200]))
+        continue
+    rc = int(rm.group("rc"))
+    base = os.path.basename(path)
+
+    if base in ("python3", "python") or path.endswith("check.sh"):
+        unexpected.append(("forbidden", path, rc, args[:3]))
+        continue
+
+    if base == "git" or path == git_real or os.path.realpath(path) == git_real:
+        if rc != 0:
+            failed_path_lookups += 1
+            continue
+        # Successful git must be the expected realpath
+        if os.path.realpath(path) != git_real:
+            unexpected.append(("git-identity", path, rc, args[:4]))
+            continue
+        kind = classify_git_argv(args)
+        if kind is None:
+            unexpected.append(("git-argv", path, rc, args))
+            continue
+        name, croot = kind
+        if name.startswith("fixture-") and not fixture_root_ok(croot):
+            unexpected.append(("fixture-containment", croot, rc, args))
+            continue
+        seen[name] += 1
+        continue
+
+    # Successful non-git, non-agents-check executables are unexpected (dynamic linker etc. may appear;
+    # allow the agents-check binary and ld-linux / loader patterns).
+    if rc == 0:
+        real = os.path.realpath(path) if os.path.exists(path) else path
+        if real == bin_real or base == "agents-check":
+            continue
+        if base.startswith("ld-linux") or "ld-linux" in path or base == "locale-archive":
+            continue
+        # ignore memfd / trivial
+        if path.startswith("/usr/lib") and ("libc" in path or "libgcc" in path):
+            continue
+        # Only flag clear surprise binaries with argv0 looking like tools
+        if base in ("bash", "sh", "dash", "zsh", "env", "strace"):
+            unexpected.append(("unexpected-exec", path, rc, args[:3]))
+
+if parse_fail:
+    print("FAIL: unresolved/truncated/ambiguous exec records:", file=sys.stderr)
+    for e in parse_fail[:8]:
+        print(e, file=sys.stderr)
     sys.exit(1)
-if not allowed:
-    print("FAIL: strace recorded no git execve (expected probes/fixtures)", file=sys.stderr)
+if unexpected:
+    print("FAIL: unexpected or unauthorized executions:", file=sys.stderr)
+    for e in unexpected[:8]:
+        print(e, file=sys.stderr)
     sys.exit(1)
-print(f"pass strace git argv: {len(allowed)} allowed call(s)")
+missing = [k for k, v in seen.items() if v < 1]
+if missing:
+    print(f"FAIL: missing successful git coverage for {missing}; seen={seen}", file=sys.stderr)
+    sys.exit(1)
+print(
+    f"pass strace: successful git coverage {seen}; "
+    f"ignored_failed_lookups={failed_path_lookups}; git={git_real}"
+)
 PY
-echo "pass strace: no python3/check.sh; git argv vectors constrained"
 
-# PATH containing the binary and git only (no python3): native self-test must still pass.
+echo "pass strace: execve/execveat identity+coverage; no python3/check.sh"
+
+# PATH containing only agents-check + expected git (realpath target linked as git)
 proof_path="$(mktemp -d)"
 trap 'rm -rf "$proof_path"' EXIT
 cp "$bin" "$proof_path/agents-check"
-git_bin="$(command -v git)"
-if [[ -z "$git_bin" || ! -x "$git_bin" ]]; then
-  echo "FAIL: git not found on host PATH (required for gitmodules probe parity)" >&2
-  exit 1
-fi
-ln -s "$git_bin" "$proof_path/git"
+ln -s "$git_real" "$proof_path/git"
 set +e
 env -i HOME="$HOME" PATH="$proof_path" AGENTS_CHECK_ROOT="$root" \
   "$proof_path/agents-check" --engine native --self-test >/dev/null 2>&1
