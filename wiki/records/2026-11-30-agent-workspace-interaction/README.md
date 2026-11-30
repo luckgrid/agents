@@ -5,5 +5,7 @@ Research episode beginning 2026-11-30. These pages are proposals, not installed 
 - [Session record](session.md): owner intent, relationship to earlier work, boundaries and open decisions.
 - [Workflow patterns](patterns.md): portable methods, scratchpad synchronization, operator coordination, dashboard and example scenarios.
 - [Source survey and experiments](research.md): upstream tools, candidate capabilities, staged proof and Workstation handoff.
+- [Workbench program alignment](workbench-alignment.md): November 30 follow-up, recent PR evidence, accepted integration boundaries and dependency-driven program proposals.
+- [Standing operator handoff](operator-handoff.md): report-only intake and subsequent authorized guest feature-worktree delivery method.
 
 See [STATE](../STATE.md) for repository status. The earlier [Control / Record / Audit proposal](../../architecture/control-record-audit.md), [Conduct/session migration](../../architecture/conduct-session-migration.md) and [autonomous workflow contracts](../2026-11-24-autonomous-workflow-contracts.md) remain distinct; this episode does not amend them.
