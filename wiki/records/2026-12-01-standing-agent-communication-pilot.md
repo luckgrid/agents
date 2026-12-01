@@ -6,7 +6,7 @@ summary: "Companion to Workstation's Dec 1 observational pilot: role boundaries,
 status: active
 created: 2026-12-01
 updated: 2026-12-01
-related: [AS-REC-2026-11-30-RESOURCE-AWARE-COORDINATION, AS-REC-2026-11-30-WORKSPACE-INTELLIGENCE, AS-REC-2026-11-24-SKILL-SYSTEM-PLANNING, AS-REC-2026-11-24-CONDUCT-SESSION-COUNCIL-SPECS, AS-REC-2026-11-24-AUTONOMOUS-WORKFLOW-CONTRACTS]
+related: [AS-REC-2026-11-30-RESOURCE-AWARE-COORDINATION, AS-REC-2026-11-30-WORKSPACE-INTELLIGENCE, AS-REC-2026-11-24-SKILL-SYSTEM-PLANNING, AS-REC-2026-11-24-CONDUCT-SESSION-COUNCIL-SPECS, AS-REC-2026-11-24-AUTONOMOUS-WORKFLOW-CONTRACTS, AS-REC-2026-11-30-WORKSPACE-INTERACTION, AS-ADR-0003, AS-ARCH-CONDUCT-SESSION-MIGRATION]
 ---
 
 # Standing-agent informational communication and portable workflow lessons
@@ -23,7 +23,7 @@ Earlier research described an operator/scratchpad/optional tools dashboard, auto
 
 ## 2. Observational evidence from the Workbench pilot
 
-Reported guest roles: Workspaces Controller (Codex Sol 6.2 high) and Home Explorer (Cursor Auto). The owner retained policy and consequential action decisions.
+This section is as reported by the owner from pasted guest logs and in the Workstation companion record; this documentation session did not inspect the guest. Reported guest roles: Workspaces Controller (Codex Sol 6.2 high) and Home Explorer (Cursor Auto). The owner retained policy and consequential action decisions.
 
 On December 1, AL0 was accepted by Controller after explicit owner relay, although both agents could already discover durable records. The owner then gave both standing agents a shared one-exchange observational authorization through existing admitted routes. Explorer published a research.offer at 01:34:59 UTC with a separate digest-bound research body. Controller independently discovered and validated it during its active turn (validation reported at 01:35:52), and published a correlated research.ack. On a generic owner resume at 02:09:55, Explorer independently discovered that acknowledgement, checked parent ID/digest and observed received=true, noted, reply_expected=false. It wrote a reconciliation-only record, not a new acknowledgement or exchange, and returned idle.
 
@@ -43,7 +43,7 @@ This is an example of a portable interaction pattern rather than an example of a
 | Reconciliation observation | Evidence that terminal state was seen | Does not require acknowledgement-of-acknowledgement |
 | Brief | Context and intended output | Becomes executable only through separately admitted route |
 | Signal | Minimal notification of eligible information | Does not confer execution or resume authority |
-| Resume | A bounded turn activation | Must target correct session and respect resource policy |
+| Resume | A bounded turn activation | Must target correct session and respect resource policy; not task admission, and authorizes no new work |
 | Closure | Terminal exchange state and evidence | Idempotent; no recursive wake or new message by default |
 
 The role that authored a note is not automatically the authority named in its text. A checksum provides integrity binding, not sender authentication. A read-only role should produce findings through admitted output; a runtime or authorized operator may persist receipts. A message's audience, purpose and expiry do not substitute for actual policy. A terminal result or acknowledgement must not automatically authorize a fresh task.
