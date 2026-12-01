@@ -2,7 +2,7 @@
 id: AS-REC-2026-12-01-WORKSPACE-COMMUNICATION-INTEGRATION
 kind: session
 title: Integrating the workspace interaction research (#35) and the standing-agent communication lessons (#36)
-summary: "Owner-authorized review, remediation, qualification and squash landing of Agents #35 then #36 (docs only). One index remediation on #35; #36 integrated after #35 with an index union. Source only: no skill, pin, install, guest or runtime change; the guest named-ref condition stays open."
+summary: "Owner-authorized review, remediation, qualification and squash landing of Agents #35 then #36 (docs only). One index remediation on #35; #36 integrated after #35 with an index union. Source only: no skill, pin, install, guest or runtime change; the guest named-ref condition stays open. Issue #12 closed; STATE moved to the new tip."
 status: active
 created: 2026-12-01
 updated: 2026-12-01
@@ -61,5 +61,5 @@ Merge sequence: #35 then #36, both squash merges through the REST API with an ex
 
 - Guest: synchronize the named refs through the existing owner-controlled route and verify them before any guest-local documentation qualification or operator work that relies on these pages. Source merge does not imply sync, pin, install or admission. The installed pin stays `44f44ca2da5e44582689e54c906c43cc9e635e94`.
 - The existing Agents workspace operator can take the report-only intake in the [operator handoff](2026-11-30-agent-workspace-interaction/operator-handoff.md) (A0/WI0) when the owner admits it. Nothing here dispatches it.
-- STATE is unchanged: both packages are proposed research and change no authoritative state. A later STATE reconciliation may note the new tip.
-- Remaining open after the merges: [issue #12](https://github.com/luckgrid/agents/issues/12) (source-fixed; host close pending) and this closeout's own PR. No other Agents PRs were open, and nothing was closed by this work.
+- STATE records the new tip `1b6e00a…` and issue #12's closure in the same PR as this record. The research packages are proposed and stay out of STATE's status tables, except for one merged-PR row.
+- [Issue #12](https://github.com/luckgrid/agents/issues/12) was closed on 2026-12-01 with an evidence comment (fix through #24; its named self-test cases re-verified at `1b6e00a…`). No other Agents PRs or issues were open apart from this closeout's own PR.
