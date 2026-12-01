@@ -13,7 +13,7 @@ related: [AS-REC-2026-11-30-RESOURCE-AWARE-COORDINATION, AS-REC-2026-11-30-WORKS
 
 ## Scope
 
-A dated successor to the November 30 agent-workspace interaction research, based on the Workstation ChatGPT conversation **Steer Autonomous Agent Exchange**, the owner's pasted guest logs, related chat summaries and repository sources. The primary operational chronology, exact evidence and prompt decisions live in the [Workstation companion record](https://github.com/luckgrid/workstation/blob/docs/standing-agent-communication-pilot-20261201/wiki/records/2026-12-01-standing-agent-communication-pilot.md). This page does not change skills, registry, ADRs, STATE, roadmap, installed runtime, role configuration, permissions or queue. Historical prompts are evidence, not grants.
+A dated successor to the November 30 agent-workspace interaction research, based on the Workstation ChatGPT conversation **Steer Autonomous Agent Exchange**, the owner's pasted guest logs, related chat summaries and repository sources. The primary operational chronology, reported evidence and prompt decisions live in the [Workstation companion record](https://github.com/luckgrid/workstation/blob/38ff279643ca584470c158e9842a62ce9169e930/wiki/records/2026-12-01-standing-agent-communication-pilot.md) (private repository; collaborator access required). This page does not change skills, registry, ADRs, STATE, roadmap, installed runtime, role configuration, permissions or queue. Historical prompts are evidence, not grants.
 
 ## 1. What the owner is trying to achieve
 
@@ -107,7 +107,7 @@ The owner approved a temporary 2/3/1 ceiling for the Workbench session: two acti
 | Start Workbench Agents / Realign Controller, Nov 30–Dec 1 | AL0 origin, focused workload, #134/#35/#135 scope, temporary resource budget | [Workstation #134](https://github.com/luckgrid/workstation/pull/134) |
 | Design Workbench Security Layer, Nov 30 | Neutral term map, coordinated research sessions, reusable operational skills; Ultrarepo example only | [Workstation #135](https://github.com/luckgrid/workstation/pull/135) |
 | Plan Nested Sidebars, Dec 1 | Recursive agent/workspace relationships, mock preservation and feasibility first | [Workstation #136](https://github.com/luckgrid/workstation/pull/136) |
-| Steer Autonomous Agent Exchange, Dec 1 | First bidirectional pull-based informational pilot; activation gap | [Workstation companion record](https://github.com/luckgrid/workstation/blob/docs/standing-agent-communication-pilot-20261201/wiki/records/2026-12-01-standing-agent-communication-pilot.md) |
+| Steer Autonomous Agent Exchange, Dec 1 | First bidirectional pull-based informational pilot; activation gap | [Workstation companion record](https://github.com/luckgrid/workstation/blob/38ff279643ca584470c158e9842a62ce9169e930/wiki/records/2026-12-01-standing-agent-communication-pilot.md) |
 
 Related chats were recovered as contextual summaries, not complete transcripts. #35, Workstation #134–#136 were confirmed open drafts through GitHub at documentation time. The exact historical #35 resource-aware source and the Conduct/session record were read. Not all linked docs were reread in full. Guest records and live roles were not inspected by this documentation session.
 
@@ -118,3 +118,9 @@ Retain #35 documentation qualification condition (exact named guest ref at c98d8
 A later coordinated package can compare existing workspace/handoff, Conduct/session, review and wiki/writing primitives against the observed pilot, propose minimal portable additions only where gaps remain, and run independent qualification against exact versions and representative backends. Record rejected alternatives and concrete implementation boundaries. Keep generic informational catch-up useful even without a backend or automatic notification. Preserve the shared one-exchange budget and do not reopen it merely for research completeness.
 
 This page is a record and candidate method, not a specification adoption, runtime change, dispatch request, review verdict or authorization.
+
+## 9. December 1 successor observation
+
+The [Workstation companion successor, section 11](https://github.com/luckgrid/workstation/blob/38ff279643ca584470c158e9842a62ce9169e930/wiki/records/2026-12-01-standing-agent-communication-pilot.md#11-december-1-successor-observation) records later owner-reported Controller output that the observational pilot was closed and the closeout reused. This supersedes the pending-at-cutoff operational disposition in sections 2 and 8; it does not erase the original evidence cutoff. Treat the exchange as terminal and do not repeat it for research completeness. Neither automatic wake/activation nor AL1–AL6 acceptance is established.
+
+The terminal Controller transcript, exact reconciliation locator and digest, any changed AL0 closeout digest, AL0 proposal locator and AL1 Inspect preparation identity were not supplied in the review packet. The cloud review has not inspected the guest or independently verified these runtime claims. Preserve the distinction between reported closure and verified evidence; retain the #35 named-ref and documentation qualification gates for guest work. This source correction neither authorizes a new request nor changes any runtime or installation state.
