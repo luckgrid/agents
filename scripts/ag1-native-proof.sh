@@ -84,6 +84,9 @@ test "$(grep -c 'Command::new("git")' "$folder")" -eq 1
 echo "pass source: git only at folder probe + selftest fixture sites/argv"
 
 trace="$root/target/ag1-native-proof.strace"
+# Keep fixture scope and parser TEMP_ROOT aligned (AG-R7).
+export TMPDIR="${TMPDIR:-/tmp}"
+
 # Large -s avoids argv truncation (AG-R6: prefer collection over parser growth).
 set +e
 AGENTS_CHECK_ROOT="$root" strace -f -s 65536 -o "$trace" -e trace=execve,execveat \
@@ -130,9 +133,10 @@ def decode_cstr(s: str) -> str:
     return "".join(out)
 
 def parse_argv_list(line: str, start_idx: int):
-    """Parse C argv array starting at '['. Reject truncation (...)."""
+    """Parse C argv array starting at '['. Reject truncation (...).
+    Returns (args, end_idx_after_closing_bracket, err)."""
     if start_idx >= len(line) or line[start_idx] != "[":
-        return None, "missing ["
+        return None, start_idx, "missing ["
     i = start_idx + 1
     args = []
     n = len(line)
@@ -140,9 +144,9 @@ def parse_argv_list(line: str, start_idx: int):
         while i < n and line[i] in " \t":
             i += 1
         if i < n and line[i] == "]":
-            return args, None
+            return args, i + 1, None
         if i >= n or line[i] != '"':
-            return None, "expected quoted argv"
+            return None, start_idx, "expected quoted argv"
         i += 1
         buf = []
         while i < n:
@@ -154,23 +158,23 @@ def parse_argv_list(line: str, start_idx: int):
                 break
             buf.append(ch); i += 1
         else:
-            return None, "unfinished argv string"
+            return None, start_idx, "unfinished argv string"
         try:
             args.append(decode_cstr("".join(buf)))
         except ValueError as e:
-            return None, str(e)
+            return None, start_idx, str(e)
         while i < n and line[i] in " \t":
             i += 1
         # AG-R6: never strip truncation; reject incomplete evidence
         if i + 3 <= n and line[i : i + 3] == "...":
-            return None, "truncated argv token"
+            return None, start_idx, "truncated argv token"
         if i < n and line[i] == ",":
             i += 1
             continue
         if i < n and line[i] == "]":
-            return args, None
-        return None, "ambiguous argv list"
-    return None, "unfinished argv list"
+            return args, i + 1, None
+        return None, start_idx, "ambiguous argv list"
+    return None, start_idx, "unfinished argv list"
 
 def classify_git_argv(args):
     if not args:
@@ -192,17 +196,71 @@ def classify_git_argv(args):
             return ("fixture-add", root)
     return None
 
-def fixture_root_ok(path: str) -> bool:
-    # Self-test fixtures live under temp_dir()/agents-check-selftest-*
-    base = os.path.basename(os.path.dirname(path)) if path.endswith(".gitmodules") else os.path.basename(path)
-    # -C root is the gitmodules-* or leftover case directory under agents-check-selftest-*
-    parts = path.split(os.sep)
-    return any(p.startswith("agents-check-selftest-") for p in parts) or path.startswith("/tmp/")
+# Declared fixture scope: self-test dirs under the process temp root only (AG-R7).
+TEMP_ROOT = os.path.realpath(os.environ.get("TMPDIR") or "/tmp")
 
-EXEC_RE = re.compile(
-    r'(?P<call>execve|execveat)\("(?P<path>(?:\\.|[^"\\])*)",\s*(?P<argv>\[)'
+def fixture_root_ok(path: str) -> bool:
+    parts = path.split(os.sep)
+    if not any(p.startswith("agents-check-selftest-") for p in parts):
+        return False
+    try:
+        rp = os.path.realpath(path)
+    except OSError:
+        return False
+    return rp == TEMP_ROOT or rp.startswith(TEMP_ROOT + os.sep)
+
+# execve(path, argv, ...) versus execveat(dirfd, path, argv, ...) (AG-R7).
+EXECVE_RE = re.compile(
+    r'execve\("(?P<path>(?:\\.|[^"\\])*)",\s*(?P<argv>\[)'
 )
-RESULT_RE = re.compile(r'\)\s*=\s*(?P<rc>-?\d+)')
+EXECVEAT_RE = re.compile(
+    r'execveat\((?P<dirfd>AT_FDCWD|-?\d+)\s*,\s*"(?P<path>(?:\\.|[^"\\])*)",\s*(?P<argv>\[)'
+)
+
+def parse_result_outside_quotes(line: str, start: int):
+    """Syscall result '= N' only after argv, outside quoted/bracketed fields (AG-R6/R7)."""
+    i = start
+    n = len(line)
+    depth_brack = 0
+    in_str = False
+    while i < n:
+        ch = line[i]
+        if in_str:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            i += 1
+            continue
+        if ch == '[':
+            depth_brack += 1
+            i += 1
+            continue
+        if ch == ']':
+            depth_brack = max(0, depth_brack - 1)
+            i += 1
+            continue
+        if ch == ')' and depth_brack == 0:
+            m = re.match(r'\)\s*=\s*(?P<rc>-?\d+)', line[i:])
+            if m:
+                return int(m.group("rc")), None
+            return None, "missing-result"
+        i += 1
+    return None, "missing-result"
+
+def match_exec(line: str):
+    m = EXECVEAT_RE.search(line)
+    if m:
+        return "execveat", m
+    m = EXECVE_RE.search(line)
+    if m:
+        return "execve", m
+    return None, None
 
 lines = open(trace_path, errors="replace").read().splitlines()
 seen = {k: 0 for k in ("probe-rev-parse", "probe-ls-files", "fixture-init", "fixture-add")}
@@ -213,14 +271,12 @@ parse_fail = []
 for line in lines:
     if "execve" not in line:
         continue
-    m = EXEC_RE.search(line)
+    call, m = match_exec(line)
     if not m:
         # unfinished / unreadable exec record mentioning git-like paths → fail closed if looks like exec of interest
         if re.search(r'execve(at)?\(', line) and ("git" in line or "python" in line or "check.sh" in line):
             if "ENOENT" in line or "= -1" in line:
-                # may be truncated PATH search; still require parse of argv when path is git basename attempts
-                if re.search(r'execve(at)?\("[^"]*git"', line):
-                    # try to detect truncated: if '...' in argv region
+                if re.search(r'execve(at)?\([^)]*"[^"]*git"', line):
                     if "..." in line:
                         parse_fail.append(("truncated-or-unparsed", line[:200]))
                 continue
@@ -232,17 +288,23 @@ for line in lines:
     except ValueError as e:
         parse_fail.append((str(e), line[:200]))
         continue
-    args, err = parse_argv_list(line, m.start("argv"))
+    if call == "execveat":
+        # Descriptor-relative (non-absolute) paths cannot be resolved from the record alone.
+        _dirfd = m.group("dirfd")
+        if not path.startswith("/"):
+            parse_fail.append(("unresolved-dirfd-path", line[:200]))
+            continue
+        del _dirfd
+    args, argv_end, err = parse_argv_list(line, m.start("argv"))
     if err:
         # PATH searches for git that fail may still be fully parsed; truncation is fatal for any git attempt
         if err == "truncated argv token" or "git" in path or path.endswith("/git"):
             parse_fail.append((err, line[:200]))
         continue
-    rm = RESULT_RE.search(line[m.end():])
-    if not rm:
-        parse_fail.append(("missing-result", line[:200]))
+    rc, rerr = parse_result_outside_quotes(line, argv_end)
+    if rerr:
+        parse_fail.append((rerr, line[:200]))
         continue
-    rc = int(rm.group("rc"))
     base = os.path.basename(path)
 
     if base in ("python3", "python") or path.endswith("check.sh"):

@@ -292,17 +292,29 @@ fn kill_process_group(child_pid: u32) {
     }
 }
 
+fn git_timeout_limit() -> std::time::Duration {
+    use std::time::Duration;
+    // Test-only override; production callers leave unset → 60s shell parity.
+    std::env::var("AGENTS_CHECK_GIT_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&n| n > 0 && n <= 60)
+        .map(Duration::from_secs)
+        .unwrap_or(Duration::from_secs(60))
+}
+
 /// Run `cmd` with a 60s deadline covering process wait **and** stdout/stderr
-/// capture; kill the process group and join readers on timeout. Capture I/O
+/// capture; kill the process group and join readers on timeout or when a
+/// direct-child exit leaves descendant-held pipes open (AG-R8). Capture I/O
 /// errors propagate. Launch failures use [`git_did_not_run`].
 pub fn run_command_timeout_60s(
     mut cmd: std::process::Command,
 ) -> Result<std::process::Output, String> {
     use std::io::Read;
     use std::os::unix::process::CommandExt;
-    use std::process::{Stdio, ExitStatus};
+    use std::process::{ExitStatus, Stdio};
     use std::sync::mpsc;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -318,17 +330,27 @@ pub fn run_command_timeout_60s(
     }
     let mut child = cmd.spawn().map_err(|e| git_did_not_run(&e))?;
     let child_pid = child.id();
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "git did not run: missing stdout pipe".to_string())?;
-    let mut stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| "git did not run: missing stderr pipe".to_string())?;
+    let mut stdout = match child.stdout.take() {
+        Some(p) => p,
+        None => {
+            kill_process_group(child_pid);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("git did not run: missing stdout pipe".into());
+        }
+    };
+    let mut stderr = match child.stderr.take() {
+        Some(p) => p,
+        None => {
+            kill_process_group(child_pid);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("git did not run: missing stderr pipe".into());
+        }
+    };
     let (tx_out, rx_out) = mpsc::channel::<PipeResult>();
     let (tx_err, rx_err) = mpsc::channel::<PipeResult>();
-    std::thread::spawn(move || {
+    let out_reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
         let res = stdout
             .read_to_end(&mut buf)
@@ -336,7 +358,7 @@ pub fn run_command_timeout_60s(
             .map_err(|e| format!("git did not run: stdout capture failed: {e}"));
         let _ = tx_out.send(res);
     });
-    std::thread::spawn(move || {
+    let err_reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
         let res = stderr
             .read_to_end(&mut buf)
@@ -344,7 +366,8 @@ pub fn run_command_timeout_60s(
             .map_err(|e| format!("git did not run: stderr capture failed: {e}"));
         let _ = tx_err.send(res);
     });
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let limit = git_timeout_limit();
+    let deadline = Instant::now() + limit;
     let mut status: Option<ExitStatus> = None;
     let mut timed_out = false;
     loop {
@@ -361,7 +384,7 @@ pub fn run_command_timeout_60s(
                     timed_out = true;
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(20));
+                std::thread::sleep(std::time::Duration::from_millis(20));
             }
             Err(e) => {
                 kill_process_group(child_pid);
@@ -369,14 +392,32 @@ pub fn run_command_timeout_60s(
                 let _ = child.wait();
                 let _ = recv_until(&rx_out, deadline);
                 let _ = recv_until(&rx_err, deadline);
+                let _ = out_reader.join();
+                let _ = err_reader.join();
                 return Err(git_did_not_run(&e));
             }
         }
     }
-    // Join readers under the same deadline (killpg should release descendant writers).
-    let out_res = recv_until(&rx_out, deadline);
-    let err_res = recv_until(&rx_err, deadline);
-    if timed_out {
+    // Direct-child exit can leave descendants holding inherited pipe writers
+    // (AG-R8). Bound the drain; on incomplete capture kill the process group
+    // and join readers so nothing owned keeps running.
+    let mut out_res = recv_until(&rx_out, deadline);
+    let mut err_res = recv_until(&rx_err, deadline);
+    let capture_incomplete = out_res.is_err() || err_res.is_err();
+    if timed_out || capture_incomplete {
+        kill_process_group(child_pid);
+        let join_deadline = Instant::now() + std::time::Duration::from_millis(500);
+        if out_res.is_err() {
+            out_res = recv_until(&rx_out, join_deadline);
+        }
+        if err_res.is_err() {
+            err_res = recv_until(&rx_err, join_deadline);
+        }
+    }
+    let _ = out_reader.join();
+    let _ = err_reader.join();
+    if timed_out || capture_incomplete {
+        // Child exit alone is not a usable capture when pipes/readers remain.
         return Err(git_timed_out());
     }
     let stdout = out_res?;
