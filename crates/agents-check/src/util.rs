@@ -293,22 +293,17 @@ fn kill_process_group(child_pid: u32) {
 }
 
 fn git_timeout_limit() -> std::time::Duration {
-    use std::time::Duration;
-    // Test-only override; production callers leave unset → 60s shell parity.
-    std::env::var("AGENTS_CHECK_GIT_TIMEOUT_SECS")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .filter(|&n| n > 0 && n <= 60)
-        .map(Duration::from_secs)
-        .unwrap_or(Duration::from_secs(60))
+    std::time::Duration::from_secs(60)
 }
+
 
 /// Run `cmd` with a 60s deadline covering process wait **and** stdout/stderr
 /// capture; kill the process group and join readers on timeout or when a
 /// direct-child exit leaves descendant-held pipes open (AG-R8). Capture I/O
 /// errors propagate. Launch failures use [`git_did_not_run`].
-pub fn run_command_timeout_60s(
+fn run_command_timeout_with_limit(
     mut cmd: std::process::Command,
+    limit: std::time::Duration,
 ) -> Result<std::process::Output, String> {
     use std::io::Read;
     use std::os::unix::process::CommandExt;
@@ -366,7 +361,6 @@ pub fn run_command_timeout_60s(
             .map_err(|e| format!("git did not run: stderr capture failed: {e}"));
         let _ = tx_err.send(res);
     });
-    let limit = git_timeout_limit();
     let deadline = Instant::now() + limit;
     let mut status: Option<ExitStatus> = None;
     let mut timed_out = false;
@@ -414,12 +408,21 @@ pub fn run_command_timeout_60s(
             err_res = recv_until(&rx_err, join_deadline);
         }
     }
+    if timed_out || capture_incomplete {
+        // Bound cleanup: do not block waiting for reader joins if descendants keep
+        // inherited writers open outside the original process group.
+        if timed_out {
+            return Err(git_timed_out());
+        }
+        // Preserve pre-deadline capture read errors rather than masking as timeout.
+        return match (out_res, err_res) {
+            (Err(e), _) => Err(e),
+            (_, Err(e)) => Err(e),
+            _ => Err("git did not run: pipe capture incomplete".into()),
+        };
+    }
     let _ = out_reader.join();
     let _ = err_reader.join();
-    if timed_out || capture_incomplete {
-        // Child exit alone is not a usable capture when pipes/readers remain.
-        return Err(git_timed_out());
-    }
     let stdout = out_res?;
     let stderr = err_res?;
     let status = status.ok_or_else(|| "git did not run: missing exit status".to_string())?;
@@ -430,6 +433,21 @@ pub fn run_command_timeout_60s(
     })
 }
 
+
+
+pub fn run_command_timeout_60s(
+    cmd: std::process::Command,
+) -> Result<std::process::Output, String> {
+    run_command_timeout_with_limit(cmd, git_timeout_limit())
+}
+
+#[doc(hidden)]
+pub fn run_command_timeout_for_test(
+    cmd: std::process::Command,
+    limit: std::time::Duration,
+) -> Result<std::process::Output, String> {
+    run_command_timeout_with_limit(cmd, limit)
+}
 #[cfg(test)]
 mod git_launch_tests {
     use super::{git_did_not_run, os_key_has_git_prefix};

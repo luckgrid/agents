@@ -200,14 +200,18 @@ def classify_git_argv(args):
 TEMP_ROOT = os.path.realpath(os.environ.get("TMPDIR") or "/tmp")
 
 def fixture_root_ok(path: str) -> bool:
-    parts = path.split(os.sep)
-    if not any(p.startswith("agents-check-selftest-") for p in parts):
-        return False
+    # Resolve first, then enforce: <TEMP_ROOT>/agents-check-selftest-*/...
     try:
         rp = os.path.realpath(path)
     except OSError:
         return False
-    return rp == TEMP_ROOT or rp.startswith(TEMP_ROOT + os.sep)
+    if not (rp == TEMP_ROOT or rp.startswith(TEMP_ROOT + os.sep)):
+        return False
+    rel = os.path.relpath(rp, TEMP_ROOT)
+    if rel == "." or rel.startswith(".."):
+        return False
+    first = rel.split(os.sep, 1)[0]
+    return first.startswith("agents-check-selftest-")
 
 # execve(path, argv, ...) versus execveat(dirfd, path, argv, ...) (AG-R7).
 EXECVE_RE = re.compile(
@@ -273,14 +277,20 @@ for line in lines:
         continue
     call, m = match_exec(line)
     if not m:
-        # unfinished / unreadable exec record mentioning git-like paths → fail closed if looks like exec of interest
-        if re.search(r'execve(at)?\(', line) and ("git" in line or "python" in line or "check.sh" in line):
-            if "ENOENT" in line or "= -1" in line:
-                if re.search(r'execve(at)?\([^)]*"[^"]*git"', line):
-                    if "..." in line:
-                        parse_fail.append(("truncated-or-unparsed", line[:200]))
+        # Parse result token outside quotes before deciding whether the line is a failed probe.
+        if re.search(r'execve(at)?\(', line):
+            open_idx = line.find("(")
+            rc, _ = parse_result_outside_quotes(line, max(open_idx + 1, 0))
+            # Successful unparsed execveat is never acceptable, including descriptor/NULL-argv forms.
+            if "execveat(" in line and rc == 0:
+                parse_fail.append(("unparsed-success-execveat", line[:200]))
                 continue
-            parse_fail.append(("unparsed-exec", line[:200]))
+            if ("git" in line or "python" in line or "check.sh" in line):
+                if rc is not None and rc != 0:
+                    if re.search(r'execve(at)?\([^)]*"[^"]*git"', line) and "..." in line:
+                        parse_fail.append(("truncated-or-unparsed", line[:200]))
+                    continue
+                parse_fail.append(("unparsed-exec", line[:200]))
         continue
     path_raw = m.group("path")
     try:
