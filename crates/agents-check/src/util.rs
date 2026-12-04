@@ -279,6 +279,30 @@ fn recv_until(
     }
 }
 
+/// Prefer a real capture I/O diagnostic over a stream timeout, regardless of
+/// which stream reported first. A stdout deadline must not hide stderr I/O failure.
+fn prefer_capture_diagnostic(
+    first_out_err: Option<String>,
+    first_err_err: Option<String>,
+) -> Option<String> {
+    let is_timeout = |e: &str| e.contains("timed out");
+    match (first_out_err, first_err_err) {
+        (Some(out_e), Some(err_e)) => {
+            let out_to = is_timeout(&out_e);
+            let err_to = is_timeout(&err_e);
+            if out_to && !err_to {
+                Some(err_e)
+            } else if err_to && !out_to {
+                Some(out_e)
+            } else {
+                // Same class: keep stream order only as a tie-breaker.
+                Some(out_e)
+            }
+        }
+        (out_e, err_e) => out_e.or(err_e),
+    }
+}
+
 extern "C" {
     fn setpgid(pid: Pid, pgid: Pid) -> i32;
     fn kill(pid: Pid, sig: i32) -> i32;
@@ -413,12 +437,13 @@ fn run_command_timeout_with_limit(
     if timed_out || capture_incomplete {
         // Bound cleanup: do not block waiting for reader joins if descendants keep
         // inherited writers open outside the original process group.
+        // Prefer an underlying capture I/O diagnostic over a stream/process timeout,
+        // regardless of which stream hit the deadline first.
+        if let Some(e) = prefer_capture_diagnostic(first_out_err, first_err_err) {
+            return Err(e);
+        }
         if timed_out {
             return Err(git_timed_out());
-        }
-        // Preserve the first capture I/O diagnostic seen before cleanup retries.
-        if let Some(e) = first_out_err.or(first_err_err) {
-            return Err(e);
         }
         return Err("git did not run: pipe capture incomplete".into());
     }

@@ -278,12 +278,23 @@ for line in lines:
     call, m = match_exec(line)
     if not m:
         # Parse result token outside quotes before deciding whether the line is a failed probe.
-        if re.search(r'execve(at)?\(', line) or re.search(r'execveat resumed>', line):
+        # Include unfinished/resumed execve and execveat forms (NULL argv never matches EXECVE_RE).
+        if (
+            re.search(r'execve(at)?\(', line)
+            or re.search(r'execve(at)? resumed>', line)
+        ):
             open_idx = line.find("(")
             rc, _ = parse_result_outside_quotes(line, max(open_idx + 1, 0))
-            # Successful unparsed execveat is never acceptable, including split/resumed forms.
-            if (("execveat(" in line) or re.search(r'execveat resumed>', line)) and rc == 0:
-                parse_fail.append(("unparsed-success-execveat", line[:200]))
+            # Successful unparsed execve/execveat cannot be classified (AG-R7).
+            # Preserve the existing execveat refusal and extend it to execve,
+            # including complete NULL argv and unfinished/resumed successes.
+            if rc == 0:
+                kind = (
+                    "unparsed-success-execveat"
+                    if "execveat" in line
+                    else "unparsed-success-execve"
+                )
+                parse_fail.append((kind, line[:200]))
                 continue
             if ("git" in line or "python" in line or "check.sh" in line):
                 if rc is not None and rc != 0:
