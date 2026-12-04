@@ -74,7 +74,7 @@ When Workbench exchange is in use (names may differ elsewhere):
 If the environment’s exchange skill or gate is unavailable:
 
 1. **Stop** the file-exchange transfer path. Record the package under durable records with its identity fields.
-2. Point the owner to an **already-admitted host publication handoff** when one exists. For Workbench, that is `workbench-handoff` mode `dev`, including its **`wb draft <ID>`** path (draft PR without merge). Do **not** automatically select `wb ship`, and do **not** imply merge, install or land authorization.
+2. Point the owner to an **already-admitted host publication handoff** when one exists. For Workbench, that is `workbench-handoff` mode `dev`. The ordinary single-candidate draft path needs a four-field plain `KEY VALUE` `.draft` request and one owner line **`wb draft <ID>`** (see `handoff`). Give that one command alone, not a chained command or a guest-written script. Rebased open-PR and named multi-candidate cases stay in that `dev` contract; multi-step fallbacks stay in its individually gated steps. Do **not** automatically select `wb ship`, and do **not** imply merge, install or land authorization.
 3. Never improvise a transfer route (no raw `scp`, mount or pipe-to-shell).
 
 ## Hard rules
