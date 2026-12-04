@@ -278,11 +278,11 @@ for line in lines:
     call, m = match_exec(line)
     if not m:
         # Parse result token outside quotes before deciding whether the line is a failed probe.
-        if re.search(r'execve(at)?\(', line):
+        if re.search(r'execve(at)?\(', line) or re.search(r'execveat resumed>', line):
             open_idx = line.find("(")
             rc, _ = parse_result_outside_quotes(line, max(open_idx + 1, 0))
-            # Successful unparsed execveat is never acceptable, including descriptor/NULL-argv forms.
-            if "execveat(" in line and rc == 0:
+            # Successful unparsed execveat is never acceptable, including split/resumed forms.
+            if (("execveat(" in line) or re.search(r'execveat resumed>', line)) and rc == 0:
                 parse_fail.append(("unparsed-success-execveat", line[:200]))
                 continue
             if ("git" in line or "python" in line or "check.sh" in line):
@@ -307,6 +307,11 @@ for line in lines:
         del _dirfd
     args, argv_end, err = parse_argv_list(line, m.start("argv"))
     if err:
+        # Successful records with argv-parse failure are never acceptable (AG-R7).
+        rc_any, _ = parse_result_outside_quotes(line, m.end())
+        if rc_any == 0:
+            parse_fail.append(("successful-record-with-argv-parse-failure", line[:200]))
+            continue
         # PATH searches for git that fail may still be fully parsed; truncation is fatal for any git attempt
         if err == "truncated argv token" or "git" in path or path.endswith("/git"):
             parse_fail.append((err, line[:200]))

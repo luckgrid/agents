@@ -48,15 +48,23 @@ fn descendant_cleanup_is_bounded_and_reaped() {
     }
     let pid_txt = pid_txt.expect("pid file");
     let child_pid: i32 = pid_txt.trim().parse().expect("pid int");
+    // Verify cleanup before teardown: the descendant should be reaped shortly
+    // after bounded timeout handling completes.
     let proc_path = std::path::Path::new("/proc").join(child_pid.to_string());
-    if proc_path.exists() {
-        // Descendants may escape the original process group; bounded return and
-        // reader non-blocking are the required guarantees. Best-effort cleanup:
-        let _ = Command::new("kill")
-            .arg("-9")
-            .arg(child_pid.to_string())
-            .status();
+    let mut alive = proc_path.exists();
+    if alive {
+        for _ in 0..20 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            if !proc_path.exists() {
+                alive = false;
+                break;
+            }
+        }
     }
+    assert!(
+        !alive,
+        "descendant pid {child_pid} still alive after bounded cleanup"
+    );
 
     let _ = fs::remove_file(&pid_file);
 }

@@ -384,10 +384,10 @@ fn run_command_timeout_with_limit(
                 kill_process_group(child_pid);
                 let _ = child.kill();
                 let _ = child.wait();
+                // Keep wait-error cleanup bounded; a surviving descendant can keep
+                // pipe writers open outside the original process group.
                 let _ = recv_until(&rx_out, deadline);
                 let _ = recv_until(&rx_err, deadline);
-                let _ = out_reader.join();
-                let _ = err_reader.join();
                 return Err(git_did_not_run(&e));
             }
         }
@@ -397,6 +397,8 @@ fn run_command_timeout_with_limit(
     // and join readers so nothing owned keeps running.
     let mut out_res = recv_until(&rx_out, deadline);
     let mut err_res = recv_until(&rx_err, deadline);
+    let first_out_err = out_res.as_ref().err().cloned();
+    let first_err_err = err_res.as_ref().err().cloned();
     let capture_incomplete = out_res.is_err() || err_res.is_err();
     if timed_out || capture_incomplete {
         kill_process_group(child_pid);
@@ -414,12 +416,11 @@ fn run_command_timeout_with_limit(
         if timed_out {
             return Err(git_timed_out());
         }
-        // Preserve pre-deadline capture read errors rather than masking as timeout.
-        return match (out_res, err_res) {
-            (Err(e), _) => Err(e),
-            (_, Err(e)) => Err(e),
-            _ => Err("git did not run: pipe capture incomplete".into()),
-        };
+        // Preserve the first capture I/O diagnostic seen before cleanup retries.
+        if let Some(e) = first_out_err.or(first_err_err) {
+            return Err(e);
+        }
+        return Err("git did not run: pipe capture incomplete".into());
     }
     let _ = out_reader.join();
     let _ = err_reader.join();
