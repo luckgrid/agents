@@ -252,26 +252,52 @@ pub fn git_timed_out() -> String {
     "git did not run: Command 'git' timed out after 60 seconds".into()
 }
 
-type PipeResult = Result<Vec<u8>, String>;
+type PipeResult = Result<Vec<u8>, CaptureErr>;
+
+/// Typed capture failure so priority does not depend on error wording
+/// (e.g. an I/O detail containing "Connection timed out").
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CaptureErr {
+    Deadline,
+    Io {
+        stream: &'static str,
+        detail: String,
+    },
+    Incomplete,
+}
+
+impl CaptureErr {
+    fn is_io(&self) -> bool {
+        matches!(self, CaptureErr::Io { .. })
+    }
+
+    fn into_message(self) -> String {
+        match self {
+            CaptureErr::Deadline => git_timed_out(),
+            CaptureErr::Io { stream, detail } => {
+                format!("git did not run: {stream} capture failed: {detail}")
+            }
+            CaptureErr::Incomplete => "git did not run: pipe capture incomplete".into(),
+        }
+    }
+}
 
 /// Wait for a pipe-reader result until `deadline`.
 /// Disconnected without a sent value is incomplete capture (not silent empty).
 fn recv_until(
     rx: &std::sync::mpsc::Receiver<PipeResult>,
     deadline: std::time::Instant,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, CaptureErr> {
     use std::sync::mpsc::TryRecvError;
     use std::time::Duration;
     loop {
         match rx.try_recv() {
             Ok(Ok(buf)) => return Ok(buf),
             Ok(Err(e)) => return Err(e),
-            Err(TryRecvError::Disconnected) => {
-                return Err("git did not run: pipe capture incomplete".into());
-            }
+            Err(TryRecvError::Disconnected) => return Err(CaptureErr::Incomplete),
             Err(TryRecvError::Empty) => {
                 if std::time::Instant::now() >= deadline {
-                    return Err(git_timed_out());
+                    return Err(CaptureErr::Deadline);
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
@@ -279,24 +305,19 @@ fn recv_until(
     }
 }
 
-/// Prefer a real capture I/O diagnostic over a stream timeout, regardless of
-/// which stream reported first. A stdout deadline must not hide stderr I/O failure.
+/// Prefer a real capture I/O diagnostic over a stream/process deadline by type,
+/// regardless of which stream reported first and regardless of error text.
 fn prefer_capture_diagnostic(
-    first_out_err: Option<String>,
-    first_err_err: Option<String>,
-) -> Option<String> {
-    let is_timeout = |e: &str| e.contains("timed out");
+    first_out_err: Option<CaptureErr>,
+    first_err_err: Option<CaptureErr>,
+) -> Option<CaptureErr> {
     match (first_out_err, first_err_err) {
         (Some(out_e), Some(err_e)) => {
-            let out_to = is_timeout(&out_e);
-            let err_to = is_timeout(&err_e);
-            if out_to && !err_to {
-                Some(err_e)
-            } else if err_to && !out_to {
-                Some(out_e)
-            } else {
+            match (out_e.is_io(), err_e.is_io()) {
+                (false, true) => Some(err_e),
+                (true, false) => Some(out_e),
                 // Same class: keep stream order only as a tie-breaker.
-                Some(out_e)
+                _ => Some(out_e),
             }
         }
         (out_e, err_e) => out_e.or(err_e),
@@ -306,8 +327,34 @@ fn prefer_capture_diagnostic(
 extern "C" {
     fn setpgid(pid: Pid, pgid: Pid) -> i32;
     fn kill(pid: Pid, sig: i32) -> i32;
+    fn close(fd: i32) -> i32;
+    fn poll(fds: *mut PollFd, nfds: LibcNfdsT, timeout: i32) -> i32;
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
 }
 type Pid = i32;
+type LibcNfdsT = usize;
+
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+const POLLIN: i16 = 0x1;
+const POLLERR: i16 = 0x8;
+const POLLHUP: i16 = 0x10;
+const F_GETFL: i32 = 3;
+const F_SETFL: i32 = 4;
+const O_NONBLOCK: i32 = 0x800;
+
+unsafe fn libc_fcntl(fd: i32, cmd: i32, arg: i32) -> i32 {
+    fcntl(fd, cmd, arg)
+}
+
+unsafe fn libc_fcntl_get(fd: i32, cmd: i32) -> i32 {
+    fcntl(fd, cmd)
+}
 
 fn kill_process_group(child_pid: u32) {
     let pgid = child_pid as i32;
@@ -320,16 +367,178 @@ fn git_timeout_limit() -> std::time::Duration {
     std::time::Duration::from_secs(60)
 }
 
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+
+static ACTIVE_PIPE_READERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Test seam: live stdout/stderr capture reader threads.
+#[doc(hidden)]
+pub fn active_pipe_readers() -> usize {
+    ACTIVE_PIPE_READERS.load(Ordering::SeqCst)
+}
+
+/// Cancel flag for a capture reader: checked between short poll intervals so
+/// timeout cleanup can release the thread and then drop the read-end FD even
+/// while an escaped descendant still holds the write end.
+struct PipeReaderControl {
+    cancel: Arc<AtomicBool>,
+    once: OnceFd,
+}
+
+/// Close a capture-pipe read end at most once (after the reader has exited).
+struct OnceFd {
+    fd: i32,
+    closed: Arc<AtomicBool>,
+}
+
+impl OnceFd {
+    fn new(fd: i32) -> Self {
+        Self {
+            fd,
+            closed: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn close(&self) {
+        if !self.closed.swap(true, Ordering::SeqCst) {
+            unsafe {
+                let _ = close(self.fd);
+            }
+        }
+    }
+}
+
+impl Clone for OnceFd {
+    fn clone(&self) -> Self {
+        Self {
+            fd: self.fd,
+            closed: Arc::clone(&self.closed),
+        }
+    }
+}
+
+impl Drop for OnceFd {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+fn spawn_pipe_reader(
+    pipe: impl std::os::fd::IntoRawFd,
+    stream: &'static str,
+    tx: std::sync::mpsc::Sender<PipeResult>,
+) -> (std::thread::JoinHandle<()>, PipeReaderControl) {
+    use std::io::{ErrorKind, Read};
+    use std::fs::File;
+    use std::mem::ManuallyDrop;
+    use std::os::fd::FromRawFd;
+
+    let fd = pipe.into_raw_fd();
+    // Non-blocking reads paired with poll so cancel is observed promptly.
+    unsafe {
+        let flags = libc_fcntl_get(fd, F_GETFL);
+        if flags >= 0 {
+            let _ = libc_fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+        }
+    }
+    let once = OnceFd::new(fd);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let once_reader = once.clone();
+    let cancel_reader = Arc::clone(&cancel);
+    let handle = std::thread::spawn(move || {
+        ACTIVE_PIPE_READERS.fetch_add(1, Ordering::SeqCst);
+        let _once_guard = once_reader;
+        let mut file = ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 8192];
+        let res = loop {
+            if cancel_reader.load(Ordering::SeqCst) {
+                break Err(CaptureErr::Incomplete);
+            }
+            let mut pfd = PollFd {
+                fd,
+                events: POLLIN | POLLHUP | POLLERR,
+                revents: 0,
+            };
+            let pr = unsafe { poll(&mut pfd, 1, 50) };
+            if cancel_reader.load(Ordering::SeqCst) {
+                break Err(CaptureErr::Incomplete);
+            }
+            if pr < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                break Err(CaptureErr::Io {
+                    stream,
+                    detail: err.to_string(),
+                });
+            }
+            if pr == 0 {
+                continue;
+            }
+            match file.read(&mut tmp) {
+                Ok(0) => break Ok(buf),
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => continue,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    break Err(CaptureErr::Io {
+                        stream,
+                        detail: e.to_string(),
+                    })
+                }
+            }
+        };
+        let _ = tx.send(res);
+        ACTIVE_PIPE_READERS.fetch_sub(1, Ordering::SeqCst);
+    });
+    (
+        handle,
+        PipeReaderControl {
+            cancel,
+            once,
+        },
+    )
+}
+
+fn cancel_and_release_readers(
+    out: &PipeReaderControl,
+    err: &PipeReaderControl,
+    out_reader: std::thread::JoinHandle<()>,
+    err_reader: std::thread::JoinHandle<()>,
+    deadline: std::time::Instant,
+) {
+    out.cancel.store(true, Ordering::SeqCst);
+    err.cancel.store(true, Ordering::SeqCst);
+    wait_readers_quiet(deadline);
+    // Readers have stopped using the FDs (or the wait bound elapsed); close.
+    out.once.close();
+    err.once.close();
+    drop(out_reader);
+    drop(err_reader);
+}
+
+fn wait_readers_quiet(deadline: std::time::Instant) {
+    use std::time::Duration;
+    while ACTIVE_PIPE_READERS.load(Ordering::SeqCst) > 0 {
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
 
 /// Run `cmd` with a 60s deadline covering process wait **and** stdout/stderr
-/// capture; kill the process group and join readers on timeout or when a
-/// direct-child exit leaves descendant-held pipes open (AG-R8). Capture I/O
-/// errors propagate. Launch failures use [`git_did_not_run`].
+/// capture; kill the process group and release capture readers on timeout or
+/// when a direct-child exit leaves descendant-held pipes open (AG-R8). Capture
+/// I/O errors propagate with typed priority over deadlines. Launch failures use
+/// [`git_did_not_run`].
 fn run_command_timeout_with_limit(
     mut cmd: std::process::Command,
     limit: std::time::Duration,
 ) -> Result<std::process::Output, String> {
-    use std::io::Read;
     use std::os::unix::process::CommandExt;
     use std::process::{ExitStatus, Stdio};
     use std::sync::mpsc;
@@ -349,7 +558,7 @@ fn run_command_timeout_with_limit(
     }
     let mut child = cmd.spawn().map_err(|e| git_did_not_run(&e))?;
     let child_pid = child.id();
-    let mut stdout = match child.stdout.take() {
+    let stdout = match child.stdout.take() {
         Some(p) => p,
         None => {
             kill_process_group(child_pid);
@@ -358,7 +567,7 @@ fn run_command_timeout_with_limit(
             return Err("git did not run: missing stdout pipe".into());
         }
     };
-    let mut stderr = match child.stderr.take() {
+    let stderr = match child.stderr.take() {
         Some(p) => p,
         None => {
             kill_process_group(child_pid);
@@ -369,22 +578,8 @@ fn run_command_timeout_with_limit(
     };
     let (tx_out, rx_out) = mpsc::channel::<PipeResult>();
     let (tx_err, rx_err) = mpsc::channel::<PipeResult>();
-    let out_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let res = stdout
-            .read_to_end(&mut buf)
-            .map(|_| buf)
-            .map_err(|e| format!("git did not run: stdout capture failed: {e}"));
-        let _ = tx_out.send(res);
-    });
-    let err_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let res = stderr
-            .read_to_end(&mut buf)
-            .map(|_| buf)
-            .map_err(|e| format!("git did not run: stderr capture failed: {e}"));
-        let _ = tx_err.send(res);
-    });
+    let (out_reader, out_ctl) = spawn_pipe_reader(stdout, "stdout", tx_out);
+    let (err_reader, err_ctl) = spawn_pipe_reader(stderr, "stderr", tx_err);
     let deadline = Instant::now() + limit;
     let mut status: Option<ExitStatus> = None;
     let mut timed_out = false;
@@ -408,8 +603,8 @@ fn run_command_timeout_with_limit(
                 kill_process_group(child_pid);
                 let _ = child.kill();
                 let _ = child.wait();
-                // Keep wait-error cleanup bounded; a surviving descendant can keep
-                // pipe writers open outside the original process group.
+                // Release readers even if a descendant retained a write end.
+                cancel_and_release_readers(&out_ctl, &err_ctl, out_reader, err_reader, deadline);
                 let _ = recv_until(&rx_out, deadline);
                 let _ = recv_until(&rx_err, deadline);
                 return Err(git_did_not_run(&e));
@@ -417,40 +612,40 @@ fn run_command_timeout_with_limit(
         }
     }
     // Direct-child exit can leave descendants holding inherited pipe writers
-    // (AG-R8). Bound the drain; on incomplete capture kill the process group
-    // and join readers so nothing owned keeps running.
-    let mut out_res = recv_until(&rx_out, deadline);
-    let mut err_res = recv_until(&rx_err, deadline);
+    // (AG-R8). Bound the drain; on incomplete capture kill the process group,
+    // close read ends so capture threads release FDs, then wait briefly.
+    let out_res = recv_until(&rx_out, deadline);
+    let err_res = recv_until(&rx_err, deadline);
     let first_out_err = out_res.as_ref().err().cloned();
     let first_err_err = err_res.as_ref().err().cloned();
     let capture_incomplete = out_res.is_err() || err_res.is_err();
     if timed_out || capture_incomplete {
         kill_process_group(child_pid);
         let join_deadline = Instant::now() + std::time::Duration::from_millis(500);
+        // Cancel poll-loop readers, wait for them to exit, then drop read FDs.
+        cancel_and_release_readers(&out_ctl, &err_ctl, out_reader, err_reader, join_deadline);
+        // Drain any late sends; prefer diagnostics captured before cancel.
         if out_res.is_err() {
-            out_res = recv_until(&rx_out, join_deadline);
+            let _ = recv_until(&rx_out, join_deadline);
         }
         if err_res.is_err() {
-            err_res = recv_until(&rx_err, join_deadline);
+            let _ = recv_until(&rx_err, join_deadline);
         }
-    }
-    if timed_out || capture_incomplete {
-        // Bound cleanup: do not block waiting for reader joins if descendants keep
-        // inherited writers open outside the original process group.
-        // Prefer an underlying capture I/O diagnostic over a stream/process timeout,
-        // regardless of which stream hit the deadline first.
+        let _ = (out_res, err_res);
+        // Prefer an underlying capture I/O diagnostic over a stream/process
+        // deadline by type, regardless of stream order or error wording.
         if let Some(e) = prefer_capture_diagnostic(first_out_err, first_err_err) {
-            return Err(e);
+            return Err(e.into_message());
         }
         if timed_out {
             return Err(git_timed_out());
         }
-        return Err("git did not run: pipe capture incomplete".into());
+        return Err(CaptureErr::Incomplete.into_message());
     }
     let _ = out_reader.join();
     let _ = err_reader.join();
-    let stdout = out_res?;
-    let stderr = err_res?;
+    let stdout = out_res.map_err(|e| e.into_message())?;
+    let stderr = err_res.map_err(|e| e.into_message())?;
     let status = status.ok_or_else(|| "git did not run: missing exit status".to_string())?;
     Ok(std::process::Output {
         status,
@@ -474,6 +669,7 @@ pub fn run_command_timeout_for_test(
 ) -> Result<std::process::Output, String> {
     run_command_timeout_with_limit(cmd, limit)
 }
+
 #[cfg(test)]
 mod git_launch_tests {
     use super::{git_did_not_run, os_key_has_git_prefix};
@@ -496,5 +692,20 @@ mod git_launch_tests {
         assert!(!os_key_has_git_prefix(OsStr::new("PATH")));
         let weird = std::ffi::OsString::from_vec(b"GIT_\xff".to_vec());
         assert!(os_key_has_git_prefix(&weird));
+    }
+
+    #[test]
+    fn stdout_deadline_does_not_mask_stderr_io_even_with_timed_out_wording() {
+        use super::{prefer_capture_diagnostic, CaptureErr};
+        let out = CaptureErr::Deadline;
+        let err = CaptureErr::Io {
+            stream: "stderr",
+            detail: "Connection timed out".into(),
+        };
+        let chosen = prefer_capture_diagnostic(Some(out), Some(err)).expect("diag");
+        assert!(chosen.is_io(), "typed I/O must beat deadline despite wording");
+        let msg = chosen.into_message();
+        assert!(msg.contains("stderr capture failed"), "{msg}");
+        assert!(msg.contains("Connection timed out"), "{msg}");
     }
 }
