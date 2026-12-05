@@ -324,10 +324,26 @@ fn prefer_capture_diagnostic(
     }
 }
 
+/// Within one stream, a late cleanup I/O error beats an earlier deadline.
+fn fold_stream_diagnostic(
+    prior: Option<CaptureErr>,
+    late: Option<CaptureErr>,
+) -> Option<CaptureErr> {
+    match (prior, late) {
+        (Some(p), Some(l)) => {
+            if l.is_io() && !p.is_io() {
+                Some(l)
+            } else {
+                Some(p)
+            }
+        }
+        (p, l) => p.or(l),
+    }
+}
+
 extern "C" {
     fn setpgid(pid: Pid, pgid: Pid) -> i32;
     fn kill(pid: Pid, sig: i32) -> i32;
-    fn close(fd: i32) -> i32;
     fn poll(fds: *mut PollFd, nfds: LibcNfdsT, timeout: i32) -> i32;
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
 }
@@ -378,78 +394,47 @@ pub fn active_pipe_readers() -> usize {
     ACTIVE_PIPE_READERS.load(Ordering::SeqCst)
 }
 
-/// Cancel flag for a capture reader: checked between short poll intervals so
-/// timeout cleanup can release the thread and then drop the read-end FD even
-/// while an escaped descendant still holds the write end.
-struct PipeReaderControl {
+/// Per-invocation reader handle: cancel only; the reader thread alone owns and
+/// closes its pipe FD on exit (no shared OnceFd / cross-thread close).
+struct PipeReader {
     cancel: Arc<AtomicBool>,
-    once: OnceFd,
+    done: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
 }
 
-/// Close a capture-pipe read end at most once (after the reader has exited).
-struct OnceFd {
-    fd: i32,
-    closed: Arc<AtomicBool>,
-}
-
-impl OnceFd {
-    fn new(fd: i32) -> Self {
-        Self {
-            fd,
-            closed: Arc::new(AtomicBool::new(false)),
-        }
+impl PipeReader {
+    fn cancel(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
     }
 
-    fn close(&self) {
-        if !self.closed.swap(true, Ordering::SeqCst) {
-            unsafe {
-                let _ = close(self.fd);
-            }
-        }
+    fn finished(&self) -> bool {
+        self.done.load(Ordering::SeqCst)
     }
 }
 
-impl Clone for OnceFd {
-    fn clone(&self) -> Self {
-        Self {
-            fd: self.fd,
-            closed: Arc::clone(&self.closed),
-        }
-    }
-}
-
-impl Drop for OnceFd {
-    fn drop(&mut self) {
-        self.close();
-    }
-}
-
-fn spawn_pipe_reader(
-    pipe: impl std::os::fd::IntoRawFd,
+fn spawn_pipe_reader<R>(
+    mut pipe: R,
     stream: &'static str,
     tx: std::sync::mpsc::Sender<PipeResult>,
-) -> (std::thread::JoinHandle<()>, PipeReaderControl) {
-    use std::io::{ErrorKind, Read};
-    use std::fs::File;
-    use std::mem::ManuallyDrop;
-    use std::os::fd::FromRawFd;
+) -> PipeReader
+where
+    R: std::io::Read + std::os::fd::AsRawFd + Send + 'static,
+{
+    use std::io::ErrorKind;
 
-    let fd = pipe.into_raw_fd();
-    // Non-blocking reads paired with poll so cancel is observed promptly.
+    let fd = pipe.as_raw_fd();
     unsafe {
         let flags = libc_fcntl_get(fd, F_GETFL);
         if flags >= 0 {
             let _ = libc_fcntl(fd, F_SETFL, flags | O_NONBLOCK);
         }
     }
-    let once = OnceFd::new(fd);
     let cancel = Arc::new(AtomicBool::new(false));
-    let once_reader = once.clone();
+    let done = Arc::new(AtomicBool::new(false));
     let cancel_reader = Arc::clone(&cancel);
+    let done_reader = Arc::clone(&done);
     let handle = std::thread::spawn(move || {
         ACTIVE_PIPE_READERS.fetch_add(1, Ordering::SeqCst);
-        let _once_guard = once_reader;
-        let mut file = ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
         let mut buf = Vec::new();
         let mut tmp = [0u8; 8192];
         let res = loop {
@@ -478,7 +463,7 @@ fn spawn_pipe_reader(
             if pr == 0 {
                 continue;
             }
-            match file.read(&mut tmp) {
+            match pipe.read(&mut tmp) {
                 Ok(0) => break Ok(buf),
                 Ok(n) => buf.extend_from_slice(&tmp[..n]),
                 Err(e) if e.kind() == ErrorKind::WouldBlock => continue,
@@ -492,49 +477,57 @@ fn spawn_pipe_reader(
             }
         };
         let _ = tx.send(res);
+        // Sole ownership: dropping `pipe` closes this read end.
+        drop(pipe);
+        done_reader.store(true, Ordering::SeqCst);
         ACTIVE_PIPE_READERS.fetch_sub(1, Ordering::SeqCst);
     });
-    (
-        handle,
-        PipeReaderControl {
-            cancel,
-            once,
-        },
-    )
+    PipeReader {
+        cancel,
+        done,
+        handle: Some(handle),
+    }
 }
 
-fn cancel_and_release_readers(
-    out: &PipeReaderControl,
-    err: &PipeReaderControl,
-    out_reader: std::thread::JoinHandle<()>,
-    err_reader: std::thread::JoinHandle<()>,
+/// Cancel both readers for this invocation and wait for *their* completion
+/// flags (not a process-global count alone) before returning.
+fn cancel_and_await_readers(
+    out: &mut PipeReader,
+    err: &mut PipeReader,
     deadline: std::time::Instant,
 ) {
-    out.cancel.store(true, Ordering::SeqCst);
-    err.cancel.store(true, Ordering::SeqCst);
-    wait_readers_quiet(deadline);
-    // Readers have stopped using the FDs (or the wait bound elapsed); close.
-    out.once.close();
-    err.once.close();
-    drop(out_reader);
-    drop(err_reader);
-}
-
-fn wait_readers_quiet(deadline: std::time::Instant) {
     use std::time::Duration;
-    while ACTIVE_PIPE_READERS.load(Ordering::SeqCst) > 0 {
+    out.cancel();
+    err.cancel();
+    while !(out.finished() && err.finished()) {
         if std::time::Instant::now() >= deadline {
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
+    }
+    // Join only after done (or bound): never close FDs from this thread.
+    if out.finished() {
+        if let Some(h) = out.handle.take() {
+            let _ = h.join();
+        }
+    } else if let Some(h) = out.handle.take() {
+        // Bound exceeded: detach rather than block forever.
+        drop(h);
+    }
+    if err.finished() {
+        if let Some(h) = err.handle.take() {
+            let _ = h.join();
+        }
+    } else if let Some(h) = err.handle.take() {
+        drop(h);
     }
 }
 
 /// Run `cmd` with a 60s deadline covering process wait **and** stdout/stderr
 /// capture; kill the process group and release capture readers on timeout or
 /// when a direct-child exit leaves descendant-held pipes open (AG-R8). Capture
-/// I/O errors propagate with typed priority over deadlines. Launch failures use
-/// [`git_did_not_run`].
+/// I/O errors propagate with typed priority over deadlines, including I/O
+/// observed during cleanup. Launch failures use [`git_did_not_run`].
 fn run_command_timeout_with_limit(
     mut cmd: std::process::Command,
     limit: std::time::Duration,
@@ -578,8 +571,8 @@ fn run_command_timeout_with_limit(
     };
     let (tx_out, rx_out) = mpsc::channel::<PipeResult>();
     let (tx_err, rx_err) = mpsc::channel::<PipeResult>();
-    let (out_reader, out_ctl) = spawn_pipe_reader(stdout, "stdout", tx_out);
-    let (err_reader, err_ctl) = spawn_pipe_reader(stderr, "stderr", tx_err);
+    let mut out_reader = spawn_pipe_reader(stdout, "stdout", tx_out);
+    let mut err_reader = spawn_pipe_reader(stderr, "stderr", tx_err);
     let deadline = Instant::now() + limit;
     let mut status: Option<ExitStatus> = None;
     let mut timed_out = false;
@@ -603,8 +596,7 @@ fn run_command_timeout_with_limit(
                 kill_process_group(child_pid);
                 let _ = child.kill();
                 let _ = child.wait();
-                // Release readers even if a descendant retained a write end.
-                cancel_and_release_readers(&out_ctl, &err_ctl, out_reader, err_reader, deadline);
+                cancel_and_await_readers(&mut out_reader, &mut err_reader, deadline);
                 let _ = recv_until(&rx_out, deadline);
                 let _ = recv_until(&rx_err, deadline);
                 return Err(git_did_not_run(&e));
@@ -612,8 +604,8 @@ fn run_command_timeout_with_limit(
         }
     }
     // Direct-child exit can leave descendants holding inherited pipe writers
-    // (AG-R8). Bound the drain; on incomplete capture kill the process group,
-    // close read ends so capture threads release FDs, then wait briefly.
+    // (AG-R8). Bound the drain; cancel readers (sole FD owners) and fold any
+    // I/O observed during cleanup into diagnostic selection.
     let out_res = recv_until(&rx_out, deadline);
     let err_res = recv_until(&rx_err, deadline);
     let first_out_err = out_res.as_ref().err().cloned();
@@ -622,19 +614,21 @@ fn run_command_timeout_with_limit(
     if timed_out || capture_incomplete {
         kill_process_group(child_pid);
         let join_deadline = Instant::now() + std::time::Duration::from_millis(500);
-        // Cancel poll-loop readers, wait for them to exit, then drop read FDs.
-        cancel_and_release_readers(&out_ctl, &err_ctl, out_reader, err_reader, join_deadline);
-        // Drain any late sends; prefer diagnostics captured before cancel.
-        if out_res.is_err() {
-            let _ = recv_until(&rx_out, join_deadline);
-        }
-        if err_res.is_err() {
-            let _ = recv_until(&rx_err, join_deadline);
-        }
+        cancel_and_await_readers(&mut out_reader, &mut err_reader, join_deadline);
+        let late_out = if out_res.is_err() {
+            recv_until(&rx_out, join_deadline).err()
+        } else {
+            None
+        };
+        let late_err = if err_res.is_err() {
+            recv_until(&rx_err, join_deadline).err()
+        } else {
+            None
+        };
+        let out_diag = fold_stream_diagnostic(first_out_err, late_out);
+        let err_diag = fold_stream_diagnostic(first_err_err, late_err);
         let _ = (out_res, err_res);
-        // Prefer an underlying capture I/O diagnostic over a stream/process
-        // deadline by type, regardless of stream order or error wording.
-        if let Some(e) = prefer_capture_diagnostic(first_out_err, first_err_err) {
+        if let Some(e) = prefer_capture_diagnostic(out_diag, err_diag) {
             return Err(e.into_message());
         }
         if timed_out {
@@ -642,8 +636,8 @@ fn run_command_timeout_with_limit(
         }
         return Err(CaptureErr::Incomplete.into_message());
     }
-    let _ = out_reader.join();
-    let _ = err_reader.join();
+    let _ = out_reader.handle.take().map(|h| h.join());
+    let _ = err_reader.handle.take().map(|h| h.join());
     let stdout = out_res.map_err(|e| e.into_message())?;
     let stderr = err_res.map_err(|e| e.into_message())?;
     let status = status.ok_or_else(|| "git did not run: missing exit status".to_string())?;
@@ -704,6 +698,25 @@ mod git_launch_tests {
         };
         let chosen = prefer_capture_diagnostic(Some(out), Some(err)).expect("diag");
         assert!(chosen.is_io(), "typed I/O must beat deadline despite wording");
+        let msg = chosen.into_message();
+        assert!(msg.contains("stderr capture failed"), "{msg}");
+        assert!(msg.contains("Connection timed out"), "{msg}");
+    }
+
+    #[test]
+    fn late_cleanup_io_beats_earlier_deadline_on_same_stream() {
+        use super::{fold_stream_diagnostic, prefer_capture_diagnostic, CaptureErr};
+        // Initial receive hit Deadline; cleanup then observed stderr I/O.
+        let out_diag = fold_stream_diagnostic(Some(CaptureErr::Deadline), None);
+        let err_diag = fold_stream_diagnostic(
+            Some(CaptureErr::Deadline),
+            Some(CaptureErr::Io {
+                stream: "stderr",
+                detail: "Connection timed out".into(),
+            }),
+        );
+        let chosen = prefer_capture_diagnostic(out_diag, err_diag).expect("diag");
+        assert!(chosen.is_io(), "cleanup-path I/O must beat prior deadline");
         let msg = chosen.into_message();
         assert!(msg.contains("stderr capture failed"), "{msg}");
         assert!(msg.contains("Connection timed out"), "{msg}");

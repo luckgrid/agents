@@ -2,6 +2,7 @@
 
 use agents_check::util::{active_pipe_readers, run_command_timeout_for_test};
 use std::fs;
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -19,10 +20,63 @@ fn reap_pid(pid: i32) {
     }
 }
 
+/// Always reaps the detached fixture writer, including on panic / hang paths.
+struct FixtureGuard {
+    pid_file: PathBuf,
+    pid: Option<i32>,
+}
+
+impl FixtureGuard {
+    fn new(pid_file: PathBuf) -> Self {
+        Self {
+            pid_file,
+            pid: None,
+        }
+    }
+
+    fn poll_pid(&mut self) {
+        if self.pid.is_some() {
+            return;
+        }
+        if let Ok(s) = fs::read_to_string(&self.pid_file) {
+            if let Ok(pid) = s.trim().parse::<i32>() {
+                self.pid = Some(pid);
+            }
+        }
+    }
+
+    fn pid(&self) -> Option<i32> {
+        self.pid
+    }
+
+    fn alive(&self) -> bool {
+        self.pid
+            .map(|p| std::path::Path::new("/proc").join(p.to_string()).exists())
+            .unwrap_or(false)
+    }
+
+    fn reap_now(&mut self) {
+        if let Some(pid) = self.pid.take() {
+            reap_pid(pid);
+        } else if let Ok(s) = fs::read_to_string(&self.pid_file) {
+            if let Ok(pid) = s.trim().parse::<i32>() {
+                reap_pid(pid);
+            }
+        }
+        let _ = fs::remove_file(&self.pid_file);
+    }
+}
+
+impl Drop for FixtureGuard {
+    fn drop(&mut self) {
+        self.reap_now();
+    }
+}
+
 /// Direct child exits quickly while a descendant outside the original process
 /// group keeps an inherited stdout pipe writer open. Cleanup must return
-/// bounded, release capture readers, and the test must not hang if the helper
-/// regresses to an unconditional join.
+/// bounded, release capture readers while the writer still lives, and the test
+/// must tear the fixture down before reporting a hang/failure.
 #[test]
 fn retained_pipe_reader_lifetime_is_bounded() {
     let stamp = format!(
@@ -35,42 +89,18 @@ fn retained_pipe_reader_lifetime_is_bounded() {
     );
     let pid_file = std::env::temp_dir().join(format!("{stamp}.pid"));
     let _ = fs::remove_file(&pid_file);
-
-    // Independent watchdog: if the helper hangs, still tear the fixture down.
-    let watch_pid_file = pid_file.clone();
-    let (watch_stop_tx, watch_stop_rx) = mpsc::channel::<()>();
-    let watchdog = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            if watch_stop_rx.try_recv().is_ok() {
-                return;
-            }
-            if Instant::now() >= deadline {
-                if let Ok(s) = fs::read_to_string(&watch_pid_file) {
-                    if let Ok(pid) = s.trim().parse::<i32>() {
-                        reap_pid(pid);
-                    }
-                }
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-    });
+    let mut fixture = FixtureGuard::new(pid_file.clone());
 
     let mut cmd = Command::new("bash");
-    // setsid leaves the Command process group. After this shell exits, killpg
-    // cannot close the detached writer's end of the capture pipe.
+    // setsid leaves the Command process group. Hold inherited pipes open
+    // without writing so the escaped writer survives reader cancel/drop.
     let script = format!(
-        // Hold inherited stdout/stderr open without writing so closing the
-        // capture read ends unblocks readers via EBADF/EOF while the escaped
-        // writer process stays alive (no SIGPIPE).
         "setsid bash -c 'echo $$ > \"{pid}\"; while :; do sleep 1; done' &
 exit 0",
         pid = pid_file.display()
     );
     cmd.arg("-c").arg(script);
 
-    // Run the helper on a side thread so this test can fail closed if it hangs.
     let (tx, rx) = mpsc::channel();
     let start = Instant::now();
     std::thread::spawn(move || {
@@ -78,10 +108,36 @@ exit 0",
         let _ = tx.send((result, start.elapsed()));
     });
 
-    let (result, elapsed) = rx
-        .recv_timeout(Duration::from_secs(12))
-        .expect("helper must return within independent watchdog bound");
-    let err = result.expect_err("capture must be unusable while a detached writer holds the pipe");
+    let helper_bound = Duration::from_secs(12);
+    let (result, elapsed) = loop {
+        fixture.poll_pid();
+        match rx.try_recv() {
+            Ok(pair) => break pair,
+            Err(mpsc::TryRecvError::Empty) => {
+                if start.elapsed() >= helper_bound {
+                    // Bounded fixture teardown BEFORE reporting the hang.
+                    fixture.reap_now();
+                    panic!(
+                        "helper hung beyond {:?}; fixture reaped before failure report",
+                        helper_bound
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                fixture.reap_now();
+                panic!("helper thread disconnected before result");
+            }
+        }
+    };
+
+    let err = match result {
+        Err(e) => e,
+        Ok(_) => {
+            fixture.reap_now();
+            panic!("capture must be unusable while a detached writer holds the pipe");
+        }
+    };
 
     assert!(
         err.contains("timed out") || err.contains("capture"),
@@ -93,7 +149,9 @@ exit 0",
         elapsed.as_secs_f64()
     );
 
-    // Capture readers must have released before fixture teardown.
+    // Distinguish reader exit from fixture writer teardown: readers must be
+    // gone while the detached writer is still alive.
+    fixture.poll_pid();
     let readers_deadline = Instant::now() + Duration::from_millis(500);
     while active_pipe_readers() > 0 && Instant::now() < readers_deadline {
         std::thread::sleep(Duration::from_millis(10));
@@ -101,37 +159,18 @@ exit 0",
     assert_eq!(
         active_pipe_readers(),
         0,
-        "capture readers must exit and release FDs before fixture teardown"
+        "capture readers must exit before fixture writer teardown"
     );
-
-    // Bounded fixture teardown: the detached holder is outside the original
-    // group, so reap it explicitly after the API returned.
-    let mut pid_txt = None;
-    for _ in 0..40 {
-        if let Ok(s) = fs::read_to_string(&pid_file) {
-            if !s.trim().is_empty() {
-                pid_txt = Some(s);
-                break;
-            }
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let pid_txt = pid_txt.expect("detached descendant pid file");
-    let child_pid: i32 = pid_txt.trim().parse().expect("pid int");
-    let proc_path = std::path::Path::new("/proc").join(child_pid.to_string());
-
-    // Retained-pipe scenario requires the holder to survive original-group cleanup.
+    let writer_pid = fixture.pid().expect("detached fixture pid");
     assert!(
-        proc_path.exists(),
-        "detached pid {child_pid} should still be alive after bounded API return"
-    );
-    reap_pid(child_pid);
-    assert!(
-        !proc_path.exists(),
-        "fixture teardown must reap detached pid {child_pid}"
+        fixture.alive(),
+        "detached fixture writer must still hold its pipe after readers exit"
     );
 
-    let _ = fs::remove_file(&pid_file);
-    let _ = watch_stop_tx.send(());
-    let _ = watchdog.join();
+    // Explicit bounded teardown (Drop also covers panic paths).
+    fixture.reap_now();
+    assert!(
+        !std::path::Path::new("/proc").join(writer_pid.to_string()).exists(),
+        "fixture teardown must reap detached writer {writer_pid}"
+    );
 }
