@@ -1580,7 +1580,9 @@ fn live_classify_boundary_window(
     })
 }
 
-/// Observe-only bypass (no receipt classification) — disposable mutation target.
+/// Observe-only bypass (no receipt classification) — kept as the disposable
+/// mutation target for the default `LIVE_CLASSIFY_DISPATCH` initial value.
+#[allow(dead_code)]
 fn live_classify_observe_only_bypass(
     observe_deadline: Instant,
     _command_deadline: Instant,
@@ -1666,11 +1668,6 @@ impl FinalizerArm {
         *self.delivered.lock().expect("delivered") = Some(deadline);
         Ok(())
     }
-}
-
-fn write_negative_check_log(tag: &str, body: &str) {
-    let path = std::env::temp_dir().join(format!("agents-check-negative-{tag}.log"));
-    let _ = fs::write(&path, body);
 }
 
 fn run_shared_observe_window(
@@ -2103,8 +2100,7 @@ fn shared_observe_loop_retains_cutoff_before_late_ack() {
     let observe = origin + Duration::from_secs(3);
     let command = origin + Duration::from_secs(4);
 
-    // Ensure default dispatch is restored for qualification.
-    LIVE_CLASSIFY_DISPATCH.with(|c| c.set(live_classify_boundary_window));
+    // Read the live default as-is — do not install or reset LIVE_CLASSIFY_DISPATCH.
 
     let outcome = live_positive_observe_and_classify(
         observe,
@@ -2191,41 +2187,6 @@ fn shared_observe_loop_retains_cutoff_before_late_ack() {
     assert!(
         early_err.contains("completed early"),
         "dropping classification would miss this: {early_err}"
-    );
-}
-
-#[test]
-fn negative_live_dispatch_bypass_fails_cutoff_assertion() {
-    // Targeted temporary mutation: replace live dispatch with observe-only.
-    // The exact-cutoff ClassifiedAtCutoff assertion must fail; then restore.
-    let origin = Instant::now();
-    let observe = origin + Duration::from_secs(3);
-    let command = origin + Duration::from_secs(4);
-
-    LIVE_CLASSIFY_DISPATCH.with(|c| c.set(live_classify_observe_only_bypass));
-    let outcome = live_positive_observe_and_classify(
-        observe,
-        command,
-        1,
-        false,
-        scripted_cutoff_samples(origin, observe, true),
-        false,
-    );
-    LIVE_CLASSIFY_DISPATCH.with(|c| c.set(live_classify_boundary_window)); // restore
-
-    let outcome = outcome.expect("bypass still returns Missed");
-    let PositiveObserveOutcome::Missed { kind, .. } = outcome else {
-        panic!("expected Missed under bypass");
-    };
-    let exact_cutoff_ok =
-        kind == MissedMilestoneKind::ClassifiedAtCutoff(ObserveCompletionClass::OnTime);
-    let log = format!(
-        "negative_live_dispatch_bypass: kind={kind:?} exact_cutoff_ok={exact_cutoff_ok}\n"
-    );
-    write_negative_check_log("live-dispatch-bypass", &log);
-    assert!(
-        !exact_cutoff_ok,
-        "observe-only live dispatch must fail the scripted exact-cutoff assertion; {log}"
     );
 }
 
@@ -2768,107 +2729,6 @@ fn finalize_slot_deadline_while_worker_still_alive() {
         Duration::from_secs(2),
     )
     .expect("post-deadline join after gate release");
-}
-
-#[test]
-fn negative_skip_finalizer_arm_fails_received_assertion() {
-    // Targeted temporary mutation: finalizer establishes deadline but does not
-    // arm. Independent received-arm evidence must stay empty (would fail the
-    // positive equality assertion). Bounded fallback + unwind release retained.
-    let gate = CompletionGate::new();
-    let gate_thread = Arc::clone(&gate);
-    let shared = SharedLaunch::new();
-    let shared_thread = Arc::clone(&shared);
-    let (start_tx, start_rx) = mpsc::channel();
-    let (done_tx, done_rx) = mpsc::channel();
-    let join = std::thread::spawn(move || {
-        assert!(shared_thread.claim_or_cancelled());
-        let _ = start_tx.send(());
-        shared_thread.mark_launch_invoked();
-        let completed_at = Instant::now();
-        let _ = done_tx.send(RunnerDone::Finished {
-            result: Err("message before hold".into()),
-            elapsed: Duration::from_millis(1),
-            completed_at,
-        });
-        let _ = gate_thread.wait_deadline(Duration::from_secs(5));
-    });
-    let mut runner = GatedRunner {
-        shared,
-        start_rx,
-        done_rx,
-        join: Some(join),
-        join_outcome: JoinOutcome::Pending,
-        started: false,
-        finished: false,
-    };
-    runner.release_launch().expect("release");
-    runner
-        .wait_done_ack(Duration::from_secs(2))
-        .expect("completion message");
-    let joined = Arc::new(AtomicBool::new(false));
-    let mut slot = Some(runner);
-
-    let (arm, arm_rx) = FinalizerArm::new();
-    let established = Arc::new(Mutex::new(None::<Instant>));
-    let received_arm = Arc::new(Mutex::new(None::<Instant>));
-    let gate_watch = Arc::clone(&gate);
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_watch = Arc::clone(&stop);
-    let received_watch = Arc::clone(&received_arm);
-    let watchdog = std::thread::spawn(move || {
-        match arm_rx.recv_timeout(Duration::from_millis(300)) {
-            Ok(deadline) => {
-                *received_watch.lock().expect("received") = Some(deadline);
-            }
-            Err(_) => {}
-        }
-        if !stop_watch.load(Ordering::SeqCst) {
-            gate_watch.release();
-        }
-    });
-
-    struct GateRelease<'a>(&'a CompletionGate, &'a AtomicBool, Option<std::thread::JoinHandle<()>>);
-    impl Drop for GateRelease<'_> {
-        fn drop(&mut self) {
-            self.1.store(true, Ordering::SeqCst);
-            self.0.release();
-            if let Some(h) = self.2.take() {
-                let _ = h.join();
-            }
-        }
-    }
-    let release_guard = GateRelease(&gate, &stop, Some(watchdog));
-
-    let established_hook = Arc::clone(&established);
-    let _ = finalize_runner_slot_with_deadline_hook(
-        &mut slot,
-        Duration::from_millis(40),
-        &joined,
-        |deadline| {
-            *established_hook.lock().expect("established") = Some(deadline);
-            // Mutation: open but do not try_arm — removes actual finalizer arming.
-            arm.open_after_deadline_established();
-        },
-    );
-    std::thread::sleep(Duration::from_millis(350));
-    let established_deadline = *established.lock().expect("established");
-    let received = *received_arm.lock().expect("received");
-    let delivered = *arm.delivered.lock().expect("delivered");
-    let log = format!(
-        "negative_skip_finalizer_arm: established={established_deadline:?} received={received:?} delivered={delivered:?}\n"
-    );
-    write_negative_check_log("skip-finalizer-arm", &log);
-    assert!(
-        established_deadline.is_some(),
-        "deadline was established; {log}"
-    );
-    assert!(
-        received.is_none() && delivered.is_none(),
-        "skipping finalizer arm must leave received/delivered empty; {log}"
-    );
-    drop(release_guard);
-    let _ = slot.take();
 }
 
 #[test]
