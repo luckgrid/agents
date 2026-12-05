@@ -947,30 +947,42 @@ impl GatedRunner {
             }
             std::thread::sleep(Duration::from_millis(10));
         };
-        // Only take the join handle after finished is set; preserve it on deadline.
-        if self.finished {
-            if let Some(j) = self.join.take() {
-                if Instant::now() >= deadline {
-                    self.join = Some(j);
-                    return Err(format!(
-                        "runner join not confirmed within {bound:?}"
-                    ));
-                }
-                j.join()
-                    .map_err(|_| "runner thread join failed".to_string())?;
-            }
-        }
+        join_handle_under_deadline(&mut self.join, deadline, bound)?;
         Ok(done)
     }
+}
+
+/// Deadline-aware join used by ready-message and already-received cleanup paths.
+/// Waits for `is_finished` under `deadline` before taking the handle; preserves
+/// the handle on deadline; propagates join panics.
+fn join_handle_under_deadline(
+    join: &mut Option<std::thread::JoinHandle<()>>,
+    deadline: Instant,
+    bound: Duration,
+) -> Result<(), String> {
+    let Some(handle) = join.as_ref() else {
+        return Ok(());
+    };
+    while !handle.is_finished() {
+        if Instant::now() >= deadline {
+            return Err(format!("runner join not confirmed within {bound:?}"));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let handle = join.take().expect("join present after is_finished");
+    handle
+        .join()
+        .map_err(|_| "runner thread join failed".to_string())
 }
 
 impl Drop for GatedRunner {
     fn drop(&mut self) {
         self.request_cancel();
+        let deadline = Instant::now() + REAP_BOUND;
         if !self.finished {
             let _ = self.wait_finished(REAP_BOUND);
-        } else if let Some(j) = self.join.take() {
-            let _ = j.join();
+        } else {
+            let _ = join_handle_under_deadline(&mut self.join, deadline, REAP_BOUND);
         }
     }
 }
@@ -1027,18 +1039,30 @@ fn finalize_runner_slot(
     let Some(r) = runner.as_mut() else {
         return Ok(());
     };
-    if r.finished {
-        if let Some(j) = r.join.take() {
-            let _ = j.join();
+    let deadline = Instant::now() + bound;
+    // Ready-message path: wait for receipt under the same absolute deadline.
+    if !r.finished {
+        r.request_cancel();
+        loop {
+            match r.try_recv() {
+                Ok(Some(_)) => break,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        return Err(format!(
+                            "bounded runner cleanup failed: runner completion not confirmed within {bound:?}"
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => {
+                    return Err(format!("bounded runner cleanup failed: {e}"));
+                }
+            }
         }
-        // Joined while the slot still holds the runner (before Drop fallback).
-        joined_explicit.store(true, Ordering::SeqCst);
-        let _ = runner.take();
-        return Ok(());
     }
-    r.request_cancel();
-    match r.wait_finished(bound) {
-        Ok(_) => {
+    // Already-received and ready-message paths share the deadline-aware join.
+    match join_handle_under_deadline(&mut r.join, deadline, bound) {
+        Ok(()) => {
             joined_explicit.store(true, Ordering::SeqCst);
             let _ = runner.take();
             Ok(())
@@ -1092,16 +1116,25 @@ fn finalize_pipe_slots(slots: &mut PipeCleanupSlots) -> Result<(), String> {
 }
 
 /// Acquire `lock`, then refuse if `fail_closed` is set under that guard.
-/// `before_lock` runs immediately before the blocking lock (for waiter sync).
+/// `on_would_block` runs only after `try_lock` returns `WouldBlock` (contended).
 fn acquire_fail_closed_lock<'a>(
     lock: &'a Mutex<()>,
     fail_closed: &AtomicBool,
-    before_lock: impl FnOnce(),
+    mut on_would_block: impl FnMut(),
 ) -> std::sync::MutexGuard<'a, ()> {
-    before_lock();
-    let g = match lock.lock() {
+    let g = match lock.try_lock() {
         Ok(g) => g,
-        Err(_) => {
+        Err(std::sync::TryLockError::WouldBlock) => {
+            on_would_block();
+            match lock.lock() {
+                Ok(g) => g,
+                Err(_) => {
+                    fail_closed.store(true, Ordering::SeqCst);
+                    panic!("pipe reader serialization lock poisoned; refusing overlap");
+                }
+            }
+        }
+        Err(std::sync::TryLockError::Poisoned(_)) => {
             fail_closed.store(true, Ordering::SeqCst);
             panic!("pipe reader serialization lock poisoned; refusing overlap");
         }
@@ -1218,6 +1251,7 @@ fn predeadline_acked_reap_holds(
 struct ObserveSample {
     helper_gone: bool,
     holder_alive: bool,
+    holder_detail: String,
     marker_acked: bool,
     sampled_done: Option<RunnerDone>,
     sample_at: Instant,
@@ -1231,6 +1265,11 @@ fn take_observe_sample(
 ) -> Result<ObserveSample, String> {
     let helper_gone = !proc_exists(helper_pid);
     let holder_alive = holder.is_running();
+    let holder_detail = if holder_alive {
+        String::new()
+    } else {
+        holder.read_stderr()
+    };
     let marker_acked = fs::read_to_string(exit_marker)
         .map(|s| s.contains("acked_exit"))
         .unwrap_or(false);
@@ -1239,6 +1278,7 @@ fn take_observe_sample(
     Ok(ObserveSample {
         helper_gone,
         holder_alive,
+        holder_detail,
         marker_acked,
         sampled_done,
         sample_at,
@@ -1252,19 +1292,21 @@ struct ObserveWindowResult {
     boundary_done: Option<RunnerDone>,
 }
 
-fn run_shared_observe_window(
-    helper_pid: i32,
-    holder: &mut PipeWriterChild,
-    runner: &mut GatedRunner,
-    exit_marker: &Path,
+/// Parameterized observation loop: `next_sample` supplies each ObserveSample
+/// (live capture or deterministic regression). Sleeps between live samples only
+/// when `pace` is true.
+fn run_shared_observe_window_with_source(
     observe_deadline: Instant,
     require_live_before_deadline: bool,
+    helper_pid: i32,
+    mut next_sample: impl FnMut() -> Result<ObserveSample, String>,
+    pace: bool,
 ) -> Result<ObserveWindowResult, String> {
     let mut samples = 0u32;
     let mut boundary_done = None;
     let mut saw_predeadline = false;
     loop {
-        let sample = take_observe_sample(helper_pid, holder, runner, exit_marker)?;
+        let sample = next_sample()?;
         if sample.sample_at >= observe_deadline {
             boundary_done = sample.sampled_done;
             break;
@@ -1278,7 +1320,7 @@ fn run_shared_observe_window(
             if !sample.holder_alive {
                 return Err(format!(
                     "holder died before observe_deadline; stderr={}",
-                    holder.read_stderr()
+                    sample.holder_detail
                 ));
             }
         }
@@ -1292,18 +1334,36 @@ fn run_shared_observe_window(
             sample.marker_acked,
         )? {
             saw_predeadline = true;
-            // Do not consume again — discard only if unused; no second read.
             let _ = sample.sampled_done;
             break;
         }
         let _ = sample.sampled_done;
-        std::thread::sleep(Duration::from_millis(10));
+        if pace {
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
     Ok(ObserveWindowResult {
         saw_predeadline,
         samples,
         boundary_done,
     })
+}
+
+fn run_shared_observe_window(
+    helper_pid: i32,
+    holder: &mut PipeWriterChild,
+    runner: &mut GatedRunner,
+    exit_marker: &Path,
+    observe_deadline: Instant,
+    require_live_before_deadline: bool,
+) -> Result<ObserveWindowResult, String> {
+    run_shared_observe_window_with_source(
+        observe_deadline,
+        require_live_before_deadline,
+        helper_pid,
+        || take_observe_sample(helper_pid, holder, runner, exit_marker),
+        true,
+    )
 }
 
 fn classify_finished_or_err(
@@ -1394,6 +1454,11 @@ fn retained_pipe_reader_lifetime_is_bounded() {
             false,
         )?;
         if !window.saw_predeadline {
+            // Classify any preserved boundary completion before the missed-
+            // milestone diagnostic (distinct failure modes; no second consume).
+            if let Some(ref done) = window.boundary_done {
+                classify_finished_or_err(done, observe_deadline, command_deadline)?;
+            }
             return Err(format!(
                 "helper {helper_pid} missed predeadline_acked_reap_holds before {observe_deadline:?}; holder_alive={} marker={}",
                 holder.is_running(),
@@ -1669,9 +1734,10 @@ fn observe_completion_classes_use_absolute_instants() {
 }
 
 #[test]
-fn shared_observe_path_cutoff_completion_and_late_ack() {
-    // Drive the same pure predicate + classifier the capture loops use, with
-    // controlled inputs: completion at cutoff, and ACK strictly after cutoff.
+fn shared_observe_loop_retains_cutoff_before_late_ack() {
+    // Feed the actual shared observation loop: completion exactly at cutoff,
+    // then an ACK-bearing sample strictly after the pre-release cutoff that the
+    // loop must not request once it has retained the cutoff receipt.
     let origin = Instant::now();
     let observe = origin + Duration::from_secs(3);
     let command = origin + Duration::from_secs(4);
@@ -1680,35 +1746,55 @@ fn shared_observe_path_cutoff_completion_and_late_ack() {
         elapsed: Duration::from_secs(3),
         completed_at: observe,
     };
-    // At cutoff the predicate is false; preserved completion classifies OnTime.
-    assert_eq!(
-        predeadline_acked_reap_holds(true, true, Some(&boundary), observe, observe, false)
-            .expect("pure"),
-        false
-    );
-    classify_finished_or_err(&boundary, observe, command).expect("boundary class");
-    // ACK after the original cutoff cannot satisfy the predeadline predicate.
-    let after_cutoff = observe + Duration::from_millis(1);
-    assert_eq!(
-        predeadline_acked_reap_holds(true, true, None, after_cutoff, observe, true).expect("pure"),
-        false
-    );
-    // Pre-deadline completion on the same sample is an early-finish error.
-    let early = RunnerDone::Finished {
-        result: Err("early".into()),
-        elapsed: Duration::from_secs(1),
-        completed_at: origin + Duration::from_secs(1),
-    };
-    let err = predeadline_acked_reap_holds(
-        true,
-        true,
-        Some(&early),
-        origin + Duration::from_secs(1),
+    let boundary_cell = std::cell::RefCell::new(Some(boundary));
+    let mut calls = 0u32;
+    let window = run_shared_observe_window_with_source(
         observe,
-        true,
+        false,
+        1,
+        || {
+            calls += 1;
+            match calls {
+                1 => Ok(ObserveSample {
+                    helper_gone: true,
+                    holder_alive: true,
+                    holder_detail: String::new(),
+                    marker_acked: false,
+                    sampled_done: None,
+                    sample_at: origin + Duration::from_secs(1),
+                }),
+                2 => Ok(ObserveSample {
+                    helper_gone: true,
+                    holder_alive: true,
+                    holder_detail: String::new(),
+                    marker_acked: false,
+                    sampled_done: boundary_cell.borrow_mut().take(),
+                    sample_at: observe,
+                }),
+                _ => Ok(ObserveSample {
+                    // ACK observed strictly after the original cutoff.
+                    helper_gone: true,
+                    holder_alive: true,
+                    holder_detail: String::new(),
+                    marker_acked: true,
+                    sampled_done: None,
+                    sample_at: observe + Duration::from_millis(5),
+                }),
+            }
+        },
+        false,
     )
-    .expect_err("early finish");
-    assert!(err.contains("before pre-deadline"));
+    .expect("shared loop");
+    assert!(
+        !window.saw_predeadline,
+        "cutoff sample must not count as predeadline"
+    );
+    assert_eq!(calls, 2, "loop must stop at cutoff and not consume late ACK");
+    let done = window
+        .boundary_done
+        .expect("shared loop must retain cutoff completion");
+    // Real positive-caller classification on the retained result.
+    classify_finished_or_err(&done, observe, command).expect("positive classification");
 }
 
 #[test]
@@ -1819,21 +1905,21 @@ fn serialized_cleanup_reports_body_and_cleanup_errors() {
 
 #[test]
 fn fail_closed_acquisition_blocks_prior_waiter() {
-    // Exercise the real parameterized acquire against an isolated lock/flag.
-    // Synchronize the waiter's acquisition attempt before the guarded flag flips.
+    // Signal only after the real helper sees WouldBlock; flip fail-closed while
+    // holding the lock, then release. Assert the specific fail-closed rejection.
     let lock = Arc::new(Mutex::new(()));
     let flag = Arc::new(AtomicBool::new(false));
     let ready = Arc::new(std::sync::Barrier::new(2));
-    let attempting = Arc::new(AtomicBool::new(false));
+    let contended = Arc::new(AtomicBool::new(false));
     let releaser = {
         let lock = Arc::clone(&lock);
         let flag = Arc::clone(&flag);
         let ready = Arc::clone(&ready);
-        let attempting = Arc::clone(&attempting);
+        let contended = Arc::clone(&contended);
         std::thread::spawn(move || {
             let guard = lock.lock().expect("holder");
             ready.wait();
-            while !attempting.load(Ordering::SeqCst) {
+            while !contended.load(Ordering::SeqCst) {
                 std::thread::yield_now();
             }
             flag.store(true, Ordering::SeqCst);
@@ -1842,23 +1928,25 @@ fn fail_closed_acquisition_blocks_prior_waiter() {
     };
     ready.wait();
     let denied = catch_unwind(AssertUnwindSafe(|| {
-        let lock = Arc::clone(&lock);
-        let flag = Arc::clone(&flag);
-        let attempting = Arc::clone(&attempting);
         let _guard = acquire_fail_closed_lock(&lock, &flag, || {
-            attempting.store(true, Ordering::SeqCst);
+            contended.store(true, Ordering::SeqCst);
         });
-        panic!("acquire unexpectedly succeeded under fail-closed");
     }));
     releaser.join().expect("releaser");
+    let payload = denied.expect_err("must reject under fail-closed");
+    let msg = payload
+        .downcast_ref::<String>()
+        .map(|s| s.as_str())
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("");
     assert!(
-        denied.is_err(),
-        "waiter synchronized at acquire must still see fail-closed under the guard"
+        msg.contains("fail-closed after incomplete cleanup"),
+        "expected specific fail-closed rejection, got {msg}"
     );
 }
 
 #[test]
-fn wait_finished_propagates_join_failure() {
+fn finalize_slot_propagates_join_panic_and_keeps_slot() {
     let shared = SharedLaunch::new();
     let shared_thread = Arc::clone(&shared);
     let (start_tx, start_rx) = mpsc::channel();
@@ -1887,20 +1975,79 @@ fn wait_finished_propagates_join_failure() {
     runner
         .wait_start_ack(Duration::from_secs(2))
         .expect("start");
-    let err = runner
-        .wait_finished(Duration::from_secs(2))
-        .expect_err("join failure");
+    // Receive the completed message so finalize takes the already-received path.
+    let _ = runner
+        .try_recv()
+        .expect("recv")
+        .expect("finished message");
+    let joined = Arc::new(AtomicBool::new(false));
+    let mut slot = Some(runner);
+    let err = finalize_runner_slot(&mut slot, Duration::from_secs(2), &joined)
+        .expect_err("join panic");
     assert!(
         err.contains("join failed"),
-        "expected join failure diagnostic, got {err}"
+        "expected join failure via slot finalizer, got {err}"
     );
+    assert!(slot.is_some(), "failed cleanup must keep the slot");
+    assert!(!joined.load(Ordering::SeqCst));
+}
+
+#[test]
+fn finalize_slot_deadline_while_worker_still_alive() {
+    let gate = CompletionGate::new();
+    let gate_thread = Arc::clone(&gate);
+    let shared = SharedLaunch::new();
+    let shared_thread = Arc::clone(&shared);
+    let (start_tx, start_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let join = std::thread::spawn(move || {
+        assert!(shared_thread.claim_or_cancelled());
+        let _ = start_tx.send(());
+        shared_thread.mark_launch_invoked();
+        let completed_at = Instant::now();
+        let _ = done_tx.send(RunnerDone::Finished {
+            result: Err("message before hold".into()),
+            elapsed: Duration::from_millis(1),
+            completed_at,
+        });
+        // Message sent but worker remains alive until the test gate releases.
+        gate_thread.wait();
+    });
+    let mut runner = GatedRunner {
+        shared,
+        start_rx,
+        done_rx,
+        join: Some(join),
+        started: false,
+        finished: false,
+    };
+    runner.release_launch().expect("release");
+    runner
+        .wait_start_ack(Duration::from_secs(2))
+        .expect("start");
+    let _ = runner
+        .try_recv()
+        .expect("recv")
+        .expect("finished message");
+    let joined = Arc::new(AtomicBool::new(false));
+    let mut slot = Some(runner);
+    let err = finalize_runner_slot(&mut slot, Duration::from_millis(40), &joined)
+        .expect_err("deadline while alive");
     assert!(
-        runner.join.is_none(),
-        "join handle consumed by the failed join attempt"
+        err.contains("join not confirmed"),
+        "expected join deadline via slot finalizer, got {err}"
     );
-    // Slot-equivalent: runner remains usable as finished-with-error path; do not
-    // pretend cleanup cleared an unfinished worker.
-    assert!(runner.finished);
+    assert!(slot.is_some(), "failed cleanup must keep the slot");
+    assert!(!joined.load(Ordering::SeqCst));
+    // Independent release and join of the test gate/worker.
+    gate.release();
+    let mut runner = slot.take().expect("retained runner");
+    join_handle_under_deadline(
+        &mut runner.join,
+        Instant::now() + Duration::from_secs(2),
+        Duration::from_secs(2),
+    )
+    .expect("post-deadline join after gate release");
 }
 
 #[test]
