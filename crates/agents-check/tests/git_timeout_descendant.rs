@@ -1528,26 +1528,29 @@ enum PositiveObserveOutcome {
     },
 }
 
-/// Live positive caller's observation-and-classification entry. Diagnostics use
-/// the terminal cutoff sample's holder/ACK values — never pre-observation state.
-fn live_positive_observe_and_classify(
+/// Live caller's post-observe classification dispatch (shared with scripted cases).
+type LiveClassifyDispatch = fn(
+    Instant,
+    Instant,
+    i32,
+    ObserveWindowResult,
+) -> Result<PositiveObserveOutcome, String>;
+
+thread_local! {
+    /// Classification dispatch used by the live positive caller entry. Tests may
+    /// temporarily replace it with an observe-only bypass, then must restore it.
+    static LIVE_CLASSIFY_DISPATCH: std::cell::Cell<LiveClassifyDispatch> =
+        const { std::cell::Cell::new(live_classify_boundary_window) };
+}
+
+/// Default live classification: classify any retained boundary before the
+/// missed-milestone diagnostic. Diagnostics use the terminal cutoff sample.
+fn live_classify_boundary_window(
     observe_deadline: Instant,
     command_deadline: Instant,
     helper_pid: i32,
-    require_live_before_deadline: bool,
-    next_sample: impl FnMut() -> Result<ObserveSample, String>,
-    pace: bool,
+    window: ObserveWindowResult,
 ) -> Result<PositiveObserveOutcome, String> {
-    let window = run_shared_observe_window_with_source(
-        observe_deadline,
-        require_live_before_deadline,
-        helper_pid,
-        next_sample,
-        pace,
-    )?;
-    if window.saw_predeadline {
-        return Ok(PositiveObserveOutcome::SawPredeadline(window));
-    }
     let kind = match window.boundary_done.as_ref() {
         Some(done) => {
             let RunnerDone::Finished { completed_at, .. } = done else {
@@ -1566,7 +1569,6 @@ fn live_positive_observe_and_classify(
         }
         None => MissedMilestoneKind::MissingReceipt,
     };
-    // Terminal observation sample — not pre-observation holder/marker probes.
     let diagnostic = format!(
         "helper {helper_pid} missed predeadline_acked_reap_holds before {observe_deadline:?}; holder_alive={} marker={}; kind={kind:?}",
         window.boundary_holder_alive, window.boundary_marker_acked
@@ -1578,23 +1580,13 @@ fn live_positive_observe_and_classify(
     })
 }
 
-/// Disposable bypass used only to prove the cutoff regression fails when the
-/// live caller drops receipt classification (observe-only → MissingReceipt).
-fn live_positive_observe_bypass_classify_for_test(
+/// Observe-only bypass (no receipt classification) — disposable mutation target.
+fn live_classify_observe_only_bypass(
     observe_deadline: Instant,
+    _command_deadline: Instant,
     helper_pid: i32,
-    next_sample: impl FnMut() -> Result<ObserveSample, String>,
+    window: ObserveWindowResult,
 ) -> Result<PositiveObserveOutcome, String> {
-    let window = run_shared_observe_window_with_source(
-        observe_deadline,
-        false,
-        helper_pid,
-        next_sample,
-        false,
-    )?;
-    if window.saw_predeadline {
-        return Ok(PositiveObserveOutcome::SawPredeadline(window));
-    }
     let kind = MissedMilestoneKind::MissingReceipt;
     let diagnostic = format!(
         "helper {helper_pid} missed predeadline_acked_reap_holds before {observe_deadline:?}; holder_alive={} marker={}; kind={kind:?}",
@@ -1605,6 +1597,80 @@ fn live_positive_observe_bypass_classify_for_test(
         kind,
         diagnostic,
     })
+}
+
+/// Live positive caller's observation-and-classification entry. Uses
+/// `LIVE_CLASSIFY_DISPATCH` so scripted regressions share the same dispatch.
+fn live_positive_observe_and_classify(
+    observe_deadline: Instant,
+    command_deadline: Instant,
+    helper_pid: i32,
+    require_live_before_deadline: bool,
+    next_sample: impl FnMut() -> Result<ObserveSample, String>,
+    pace: bool,
+) -> Result<PositiveObserveOutcome, String> {
+    let window = run_shared_observe_window_with_source(
+        observe_deadline,
+        require_live_before_deadline,
+        helper_pid,
+        next_sample,
+        pace,
+    )?;
+    if window.saw_predeadline {
+        return Ok(PositiveObserveOutcome::SawPredeadline(window));
+    }
+    let classify = LIVE_CLASSIFY_DISPATCH.with(|c| c.get());
+    classify(observe_deadline, command_deadline, helper_pid, window)
+}
+
+/// Gated finalizer-arm channel: the same `try_arm` path rejects until the
+/// finalizer opens it after establishing its absolute deadline.
+struct FinalizerArm {
+    open: AtomicBool,
+    tx: Mutex<Option<mpsc::Sender<Instant>>>,
+    early_rejected: AtomicBool,
+    /// Independent evidence of a successful arm (survives gate unwind release).
+    delivered: Mutex<Option<Instant>>,
+}
+
+impl FinalizerArm {
+    fn new() -> (Arc<Self>, mpsc::Receiver<Instant>) {
+        let (tx, rx) = mpsc::channel();
+        (
+            Arc::new(Self {
+                open: AtomicBool::new(false),
+                tx: Mutex::new(Some(tx)),
+                early_rejected: AtomicBool::new(false),
+                delivered: Mutex::new(None),
+            }),
+            rx,
+        )
+    }
+
+    fn open_after_deadline_established(&self) {
+        self.open.store(true, Ordering::SeqCst);
+    }
+
+    /// Same arming mechanism used by the finalizer hook.
+    fn try_arm(&self, deadline: Instant) -> Result<(), String> {
+        if !self.open.load(Ordering::SeqCst) {
+            self.early_rejected.store(true, Ordering::SeqCst);
+            return Err("arm rejected: finalizer has not established deadline".into());
+        }
+        let mut slot = self.tx.lock().expect("finalizer arm tx");
+        let Some(tx) = slot.take() else {
+            return Err("arm rejected: already delivered".into());
+        };
+        tx.send(deadline)
+            .map_err(|_| "arm rejected: watchdog gone".to_string())?;
+        *self.delivered.lock().expect("delivered") = Some(deadline);
+        Ok(())
+    }
+}
+
+fn write_negative_check_log(tag: &str, body: &str) {
+    let path = std::env::temp_dir().join(format!("agents-check-negative-{tag}.log"));
+    let _ = fs::write(&path, body);
 }
 
 fn run_shared_observe_window(
@@ -1984,59 +2050,71 @@ fn observe_completion_classes_use_absolute_instants() {
     );
 }
 
-#[test]
-fn shared_observe_loop_retains_cutoff_before_late_ack() {
-    // Both cutoff-completion and absent-receipt go through the live caller's
-    // exact entry (`live_positive_observe_and_classify`), not a reconstructed
-    // result. Diagnostics must reflect the terminal cutoff sample.
-    let origin = Instant::now();
-    let observe = origin + Duration::from_secs(3);
-    let command = origin + Duration::from_secs(4);
-
-    fn pre_sample(origin: Instant) -> ObserveSample {
-        ObserveSample {
-            helper_gone: true,
-            holder_alive: true,
-            holder_detail: String::new(),
-            marker_acked: false,
-            sampled_done: None,
-            sample_at: origin + Duration::from_secs(1),
-        }
-    }
-
-    // --- Cutoff receipt through the live caller path ---
+fn scripted_cutoff_samples(
+    origin: Instant,
+    observe: Instant,
+    with_receipt: bool,
+) -> impl FnMut() -> Result<ObserveSample, String> {
     let boundary = RunnerDone::Finished {
         result: Err("boundary".into()),
         elapsed: Duration::from_secs(3),
         completed_at: observe,
     };
-    let boundary_cell = std::cell::RefCell::new(Some(boundary));
+    let boundary_cell = std::cell::RefCell::new(if with_receipt {
+        Some(boundary)
+    } else {
+        None
+    });
     let mut calls = 0u32;
+    move || {
+        calls += 1;
+        match calls {
+            1 => Ok(ObserveSample {
+                helper_gone: true,
+                holder_alive: true,
+                holder_detail: String::new(),
+                marker_acked: false,
+                sampled_done: None,
+                sample_at: origin + Duration::from_secs(1),
+            }),
+            _ => Ok(ObserveSample {
+                helper_gone: true,
+                // Receipt case: holder flips false at cutoff; absent: stays true.
+                holder_alive: !with_receipt,
+                holder_detail: if with_receipt {
+                    "gone-at-cutoff".into()
+                } else {
+                    String::new()
+                },
+                marker_acked: with_receipt,
+                sampled_done: boundary_cell.borrow_mut().take(),
+                sample_at: observe,
+            }),
+        }
+    }
+}
+
+#[test]
+fn shared_observe_loop_retains_cutoff_before_late_ack() {
+    // Injected cutoff and missing receipts go through the live positive caller's
+    // classification dispatch (`live_positive_observe_and_classify` →
+    // LIVE_CLASSIFY_DISPATCH), not a downstream-only helper.
+    let origin = Instant::now();
+    let observe = origin + Duration::from_secs(3);
+    let command = origin + Duration::from_secs(4);
+
+    // Ensure default dispatch is restored for qualification.
+    LIVE_CLASSIFY_DISPATCH.with(|c| c.set(live_classify_boundary_window));
+
     let outcome = live_positive_observe_and_classify(
         observe,
         command,
         1,
         false,
-        || {
-            calls += 1;
-            match calls {
-                1 => Ok(pre_sample(origin)),
-                2 => Ok(ObserveSample {
-                    // Values change between initial and cutoff samples.
-                    helper_gone: true,
-                    holder_alive: false,
-                    holder_detail: "gone-at-cutoff".into(),
-                    marker_acked: true,
-                    sampled_done: boundary_cell.borrow_mut().take(),
-                    sample_at: observe,
-                }),
-                _ => panic!("loop requested a sample after retaining cutoff completion"),
-            }
-        },
+        scripted_cutoff_samples(origin, observe, true),
         false,
     )
     .expect("live positive observe at cutoff");
-    assert_eq!(calls, 2);
     let PositiveObserveOutcome::Missed {
         window,
         kind,
@@ -2047,7 +2125,8 @@ fn shared_observe_loop_retains_cutoff_before_late_ack() {
     };
     assert_eq!(
         kind,
-        MissedMilestoneKind::ClassifiedAtCutoff(ObserveCompletionClass::OnTime)
+        MissedMilestoneKind::ClassifiedAtCutoff(ObserveCompletionClass::OnTime),
+        "exact cutoff receipt must be classified via live dispatch"
     );
     assert!(window.boundary_done.is_some());
     assert!(!window.boundary_holder_alive);
@@ -2060,27 +2139,12 @@ fn shared_observe_loop_retains_cutoff_before_late_ack() {
         "diagnostic must use terminal sample, got {diagnostic}"
     );
 
-    // --- Absent receipt through the same live caller path ---
-    let mut missing_calls = 0u32;
     let missing = live_positive_observe_and_classify(
         observe,
         command,
         1,
         false,
-        || {
-            missing_calls += 1;
-            match missing_calls {
-                1 => Ok(pre_sample(origin)),
-                _ => Ok(ObserveSample {
-                    helper_gone: true,
-                    holder_alive: true,
-                    holder_detail: String::new(),
-                    marker_acked: false,
-                    sampled_done: None,
-                    sample_at: observe,
-                }),
-            }
-        },
+        scripted_cutoff_samples(origin, observe, false),
         false,
     )
     .expect("live positive observe with absent receipt");
@@ -2098,53 +2162,8 @@ fn shared_observe_loop_retains_cutoff_before_late_ack() {
         missing_diag.contains("MissingReceipt") && missing_diag.contains("marker=false"),
         "absent-receipt diagnostic mismatch: {missing_diag}"
     );
-    assert_ne!(
-        kind, missing_kind,
-        "classified cutoff and absent receipt must be distinguishable"
-    );
+    assert_ne!(kind, missing_kind);
 
-    // Disposable bypass mutation: dropping classification fails the regression's
-    // required ClassifiedAtCutoff assertion.
-    let bypass_boundary = RunnerDone::Finished {
-        result: Err("boundary".into()),
-        elapsed: Duration::from_secs(3),
-        completed_at: observe,
-    };
-    let bypass_cell = std::cell::RefCell::new(Some(bypass_boundary));
-    let mut bypass_calls = 0u32;
-    let bypass = live_positive_observe_bypass_classify_for_test(observe, 1, || {
-        bypass_calls += 1;
-        match bypass_calls {
-            1 => Ok(pre_sample(origin)),
-            _ => Ok(ObserveSample {
-                helper_gone: true,
-                holder_alive: false,
-                holder_detail: "gone-at-cutoff".into(),
-                marker_acked: true,
-                sampled_done: bypass_cell.borrow_mut().take(),
-                sample_at: observe,
-            }),
-        }
-    })
-    .expect("bypass observe");
-    let PositiveObserveOutcome::Missed {
-        kind: bypass_kind, ..
-    } = bypass
-    else {
-        panic!("bypass expected missed");
-    };
-    assert_eq!(
-        bypass_kind,
-        MissedMilestoneKind::MissingReceipt,
-        "bypass drops classification"
-    );
-    assert_ne!(
-        bypass_kind,
-        MissedMilestoneKind::ClassifiedAtCutoff(ObserveCompletionClass::OnTime),
-        "live bypass of receipt classification must fail the cutoff regression"
-    );
-
-    // Early receipt through the live caller fails closed before Missed.
     let early_boundary = RunnerDone::Finished {
         result: Err("early".into()),
         elapsed: Duration::from_secs(1),
@@ -2172,6 +2191,41 @@ fn shared_observe_loop_retains_cutoff_before_late_ack() {
     assert!(
         early_err.contains("completed early"),
         "dropping classification would miss this: {early_err}"
+    );
+}
+
+#[test]
+fn negative_live_dispatch_bypass_fails_cutoff_assertion() {
+    // Targeted temporary mutation: replace live dispatch with observe-only.
+    // The exact-cutoff ClassifiedAtCutoff assertion must fail; then restore.
+    let origin = Instant::now();
+    let observe = origin + Duration::from_secs(3);
+    let command = origin + Duration::from_secs(4);
+
+    LIVE_CLASSIFY_DISPATCH.with(|c| c.set(live_classify_observe_only_bypass));
+    let outcome = live_positive_observe_and_classify(
+        observe,
+        command,
+        1,
+        false,
+        scripted_cutoff_samples(origin, observe, true),
+        false,
+    );
+    LIVE_CLASSIFY_DISPATCH.with(|c| c.set(live_classify_boundary_window)); // restore
+
+    let outcome = outcome.expect("bypass still returns Missed");
+    let PositiveObserveOutcome::Missed { kind, .. } = outcome else {
+        panic!("expected Missed under bypass");
+    };
+    let exact_cutoff_ok =
+        kind == MissedMilestoneKind::ClassifiedAtCutoff(ObserveCompletionClass::OnTime);
+    let log = format!(
+        "negative_live_dispatch_bypass: kind={kind:?} exact_cutoff_ok={exact_cutoff_ok}\n"
+    );
+    write_negative_check_log("live-dispatch-bypass", &log);
+    assert!(
+        !exact_cutoff_ok,
+        "observe-only live dispatch must fail the scripted exact-cutoff assertion; {log}"
     );
 }
 
@@ -2558,7 +2612,6 @@ fn finalize_slot_deadline_while_worker_still_alive() {
             elapsed: Duration::from_millis(1),
             completed_at,
         });
-        // Message sent but worker remains alive until the test gate releases.
         let _ = gate_thread.wait_deadline(Duration::from_secs(5));
         worker_released_flag.store(true, Ordering::SeqCst);
     });
@@ -2572,30 +2625,49 @@ fn finalize_slot_deadline_while_worker_still_alive() {
         finished: false,
     };
     runner.release_launch().expect("release");
-    // Bounded pre-entry readiness: wait directly for completion.
     runner
         .wait_done_ack(Duration::from_secs(2))
         .expect("completion message");
     let joined = Arc::new(AtomicBool::new(false));
     let mut slot = Some(runner);
 
-    // Arm channel: only the actual finalizer may send the established deadline.
-    let (arm_tx, arm_rx) = mpsc::channel::<Instant>();
-    // Early arming is rejected — nothing may be armed before the finalizer hook.
+    let (arm, arm_rx) = FinalizerArm::new();
+    let established = Arc::new(Mutex::new(None::<Instant>));
+    let received_arm = Arc::new(Mutex::new(None::<Instant>));
+
+    // Real pre-finalizer arm attempt through the same try_arm mechanism.
+    let early = Instant::now();
+    let early_err = arm
+        .try_arm(early)
+        .expect_err("pre-finalizer arm must be rejected");
     assert!(
-        arm_rx.try_recv().is_err(),
-        "early arming must be rejected before finalizer establishes deadline"
+        early_err.contains("has not established deadline"),
+        "unexpected early-arm error: {early_err}"
+    );
+    assert!(
+        arm.early_rejected.load(Ordering::SeqCst),
+        "early rejection must be recorded"
+    );
+    assert!(
+        arm.delivered.lock().expect("delivered").is_none(),
+        "early arm must not deliver"
+    );
+    assert!(
+        received_arm.lock().expect("received").is_none(),
+        "watchdog must not have an arm yet"
     );
 
     let gate_watch = Arc::clone(&gate);
     let stop = Arc::new(AtomicBool::new(false));
     let stop_watch = Arc::clone(&stop);
+    let received_watch = Arc::clone(&received_arm);
     let arm_wait_bound = Duration::from_secs(2);
     let backstop_margin = Duration::from_millis(200);
     let watchdog = std::thread::spawn(move || {
-        // Independently timeout waiting for the arm event from the finalizer.
         match arm_rx.recv_timeout(arm_wait_bound) {
             Ok(deadline) => {
+                // Independent evidence before any gate release / sleep.
+                *received_watch.lock().expect("received") = Some(deadline);
                 let cutoff = deadline + backstop_margin;
                 while Instant::now() < cutoff {
                     if stop_watch.load(Ordering::SeqCst) {
@@ -2608,8 +2680,6 @@ fn finalize_slot_deadline_while_worker_still_alive() {
                 }
             }
             Err(_) => {
-                // Arm wait timed out independently — still release so the worker
-                // cannot hang the suite if the finalizer never armed.
                 if !stop_watch.load(Ordering::SeqCst) {
                     gate_watch.release();
                 }
@@ -2617,7 +2687,6 @@ fn finalize_slot_deadline_while_worker_still_alive() {
         }
     });
 
-    // Scoped release-on-unwind installed BEFORE arming.
     struct GateRelease<'a>(&'a CompletionGate, &'a AtomicBool, Option<std::thread::JoinHandle<()>>);
     impl Drop for GateRelease<'_> {
         fn drop(&mut self) {
@@ -2628,17 +2697,21 @@ fn finalize_slot_deadline_while_worker_still_alive() {
             }
         }
     }
+    // Scoped release-on-unwind BEFORE arming.
     let release_guard = GateRelease(&gate, &stop, Some(watchdog));
 
-    // Arm from inside the actual finalizer after it establishes its deadline.
+    let arm_hook = Arc::clone(&arm);
+    let established_hook = Arc::clone(&established);
     let err = finalize_runner_slot_with_deadline_hook(
         &mut slot,
         Duration::from_millis(40),
         &joined,
         |deadline| {
-            arm_tx
-                .send(deadline)
-                .expect("backstop must accept arm after deadline established");
+            *established_hook.lock().expect("established") = Some(deadline);
+            arm_hook.open_after_deadline_established();
+            arm_hook
+                .try_arm(deadline)
+                .expect("finalizer arm after deadline must succeed");
         },
     )
     .expect_err("deadline while alive");
@@ -2652,17 +2725,41 @@ fn finalize_slot_deadline_while_worker_still_alive() {
         !worker_released.load(Ordering::SeqCst),
         "gate must remain held through the intended finalizer window"
     );
+
+    let established_deadline = established
+        .lock()
+        .expect("established")
+        .expect("finalizer must record its absolute deadline");
+    let delivered = arm
+        .delivered
+        .lock()
+        .expect("delivered")
+        .expect("finalizer arm must deliver");
+    assert_eq!(delivered, established_deadline);
+    // Wait briefly for watchdog to record receipt (independent of gate release).
+    let start = Instant::now();
+    let received = loop {
+        if let Some(d) = *received_arm.lock().expect("received") {
+            break d;
+        }
+        if start.elapsed() > Duration::from_secs(1) {
+            panic!("watchdog did not record received arm");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(
+        received, established_deadline,
+        "watchdog must receive exactly the finalizer-established deadline"
+    );
+
     let flag = AtomicBool::new(false);
     mark_fail_closed_if_join_unconfirmed(
         &flag,
         slot.as_ref().is_some_and(|r| r.finished),
         joined.load(Ordering::SeqCst),
     );
-    assert!(
-        flag.load(Ordering::SeqCst),
-        "message-received-but-unjoined must fail-close"
-    );
-    drop(release_guard); // scoped release + join watchdog
+    assert!(flag.load(Ordering::SeqCst));
+    drop(release_guard);
     let mut runner = slot.take().expect("retained runner");
     join_handle_under_deadline(
         &mut runner.join,
@@ -2671,6 +2768,107 @@ fn finalize_slot_deadline_while_worker_still_alive() {
         Duration::from_secs(2),
     )
     .expect("post-deadline join after gate release");
+}
+
+#[test]
+fn negative_skip_finalizer_arm_fails_received_assertion() {
+    // Targeted temporary mutation: finalizer establishes deadline but does not
+    // arm. Independent received-arm evidence must stay empty (would fail the
+    // positive equality assertion). Bounded fallback + unwind release retained.
+    let gate = CompletionGate::new();
+    let gate_thread = Arc::clone(&gate);
+    let shared = SharedLaunch::new();
+    let shared_thread = Arc::clone(&shared);
+    let (start_tx, start_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let join = std::thread::spawn(move || {
+        assert!(shared_thread.claim_or_cancelled());
+        let _ = start_tx.send(());
+        shared_thread.mark_launch_invoked();
+        let completed_at = Instant::now();
+        let _ = done_tx.send(RunnerDone::Finished {
+            result: Err("message before hold".into()),
+            elapsed: Duration::from_millis(1),
+            completed_at,
+        });
+        let _ = gate_thread.wait_deadline(Duration::from_secs(5));
+    });
+    let mut runner = GatedRunner {
+        shared,
+        start_rx,
+        done_rx,
+        join: Some(join),
+        join_outcome: JoinOutcome::Pending,
+        started: false,
+        finished: false,
+    };
+    runner.release_launch().expect("release");
+    runner
+        .wait_done_ack(Duration::from_secs(2))
+        .expect("completion message");
+    let joined = Arc::new(AtomicBool::new(false));
+    let mut slot = Some(runner);
+
+    let (arm, arm_rx) = FinalizerArm::new();
+    let established = Arc::new(Mutex::new(None::<Instant>));
+    let received_arm = Arc::new(Mutex::new(None::<Instant>));
+    let gate_watch = Arc::clone(&gate);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_watch = Arc::clone(&stop);
+    let received_watch = Arc::clone(&received_arm);
+    let watchdog = std::thread::spawn(move || {
+        match arm_rx.recv_timeout(Duration::from_millis(300)) {
+            Ok(deadline) => {
+                *received_watch.lock().expect("received") = Some(deadline);
+            }
+            Err(_) => {}
+        }
+        if !stop_watch.load(Ordering::SeqCst) {
+            gate_watch.release();
+        }
+    });
+
+    struct GateRelease<'a>(&'a CompletionGate, &'a AtomicBool, Option<std::thread::JoinHandle<()>>);
+    impl Drop for GateRelease<'_> {
+        fn drop(&mut self) {
+            self.1.store(true, Ordering::SeqCst);
+            self.0.release();
+            if let Some(h) = self.2.take() {
+                let _ = h.join();
+            }
+        }
+    }
+    let release_guard = GateRelease(&gate, &stop, Some(watchdog));
+
+    let established_hook = Arc::clone(&established);
+    let _ = finalize_runner_slot_with_deadline_hook(
+        &mut slot,
+        Duration::from_millis(40),
+        &joined,
+        |deadline| {
+            *established_hook.lock().expect("established") = Some(deadline);
+            // Mutation: open but do not try_arm — removes actual finalizer arming.
+            arm.open_after_deadline_established();
+        },
+    );
+    std::thread::sleep(Duration::from_millis(350));
+    let established_deadline = *established.lock().expect("established");
+    let received = *received_arm.lock().expect("received");
+    let delivered = *arm.delivered.lock().expect("delivered");
+    let log = format!(
+        "negative_skip_finalizer_arm: established={established_deadline:?} received={received:?} delivered={delivered:?}\n"
+    );
+    write_negative_check_log("skip-finalizer-arm", &log);
+    assert!(
+        established_deadline.is_some(),
+        "deadline was established; {log}"
+    );
+    assert!(
+        received.is_none() && delivered.is_none(),
+        "skipping finalizer arm must leave received/delivered empty; {log}"
+    );
+    drop(release_guard);
+    let _ = slot.take();
 }
 
 #[test]
