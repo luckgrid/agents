@@ -17,20 +17,26 @@ use agents_check::util::{active_pipe_readers, run_command_timeout_for_test};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const FIXTURE_ENV: &str = "AGENTS_CHECK_FIXTURE";
 const WORKER_FILTER: &str = "__fixture_worker_entry";
 const REAP_BOUND: Duration = Duration::from_secs(2);
+/// Margin before the runner's command deadline for capture-observation proofs.
+const OBSERVE_MARGIN: Duration = Duration::from_secs(1);
 
 /// Serialize tests that observe `active_pipe_readers()` (process-global).
 static PIPE_READER_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-const PHASE_PENDING: u8 = 0;
-const PHASE_RELEASED: u8 = 1;
-const PHASE_CANCELLED: u8 = 2;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchPhase {
+    Pending,
+    Released,
+    Claimed,
+    Cancelled,
+}
 
 fn proc_exists(pid: i32) -> bool {
     Path::new("/proc").join(pid.to_string()).exists()
@@ -615,58 +621,94 @@ enum RunnerDone {
 }
 
 struct SharedLaunch {
-    phase: AtomicU8,
+    phase: Mutex<LaunchPhase>,
+    /// When set, claim waits — lets tests cancel after release and before claim.
+    block_claim: AtomicBool,
     cancel_work: AtomicBool,
+    launch_invoked: AtomicBool,
 }
 
 impl SharedLaunch {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            phase: AtomicU8::new(PHASE_PENDING),
+            phase: Mutex::new(LaunchPhase::Pending),
+            block_claim: AtomicBool::new(false),
             cancel_work: AtomicBool::new(false),
+            launch_invoked: AtomicBool::new(false),
         })
     }
 
     fn release(&self) -> Result<(), String> {
-        match self.phase.compare_exchange(
-            PHASE_PENDING,
-            PHASE_RELEASED,
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-        ) {
-            Ok(_) => Ok(()),
-            Err(PHASE_CANCELLED) => Err("launch already cancelled".into()),
-            Err(PHASE_RELEASED) => Err("launch already released".into()),
-            Err(other) => Err(format!("unexpected launch phase {other}")),
+        let mut g = self.phase.lock().expect("launch phase lock");
+        match *g {
+            LaunchPhase::Pending => {
+                *g = LaunchPhase::Released;
+                Ok(())
+            }
+            LaunchPhase::Cancelled => Err("launch already cancelled".into()),
+            LaunchPhase::Released => Err("launch already released".into()),
+            LaunchPhase::Claimed => Err("launch already claimed".into()),
         }
     }
 
-    /// Revoke a pending launch, or signal in-flight work to stop.
+    /// Revoke Pending/Released under the same lock the worker uses to claim.
+    /// After Claimed, only signals in-flight cancel (stall path).
     fn cancel(&self) {
-        match self.phase.compare_exchange(
-            PHASE_PENDING,
-            PHASE_CANCELLED,
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-        ) {
-            Ok(_) => {}
-            Err(PHASE_RELEASED) => {
+        let mut g = self.phase.lock().expect("launch phase lock");
+        match *g {
+            LaunchPhase::Pending | LaunchPhase::Released => {
+                *g = LaunchPhase::Cancelled;
+            }
+            LaunchPhase::Claimed => {
                 self.cancel_work.store(true, Ordering::SeqCst);
             }
-            Err(_) => {
-                self.cancel_work.store(true, Ordering::SeqCst);
+            LaunchPhase::Cancelled => {}
+        }
+    }
+
+    /// Competing claim: `Released -> Claimed` under the cancel lock. A worker
+    /// that loses to cancel never proceeds to invoke the command.
+    fn claim_or_cancelled(&self) -> bool {
+        loop {
+            while self.block_claim.load(Ordering::SeqCst) {
+                {
+                    let g = self.phase.lock().expect("launch phase lock");
+                    if matches!(*g, LaunchPhase::Cancelled) {
+                        return false;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let mut g = self.phase.lock().expect("launch phase lock");
+            match *g {
+                LaunchPhase::Pending => {
+                    drop(g);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                LaunchPhase::Released => {
+                    *g = LaunchPhase::Claimed;
+                    return true;
+                }
+                LaunchPhase::Claimed => return true,
+                LaunchPhase::Cancelled => return false,
             }
         }
     }
 
-    fn wait_until_go_or_cancel(&self) -> bool {
-        loop {
-            match self.phase.load(Ordering::SeqCst) {
-                PHASE_CANCELLED => return false,
-                PHASE_RELEASED => return true,
-                _ => std::thread::sleep(Duration::from_millis(5)),
-            }
-        }
+    fn phase(&self) -> LaunchPhase {
+        *self.phase.lock().expect("launch phase lock")
+    }
+
+    fn set_block_claim(&self, block: bool) {
+        self.block_claim.store(block, Ordering::SeqCst);
+    }
+
+    fn mark_launch_invoked(&self) {
+        self.launch_invoked.store(true, Ordering::SeqCst);
+    }
+
+    fn launch_was_invoked(&self) -> bool {
+        self.launch_invoked.load(Ordering::SeqCst)
     }
 }
 
@@ -686,11 +728,12 @@ impl GatedRunner {
         let (start_tx, start_rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
         let join = std::thread::spawn(move || {
-            if !shared_thread.wait_until_go_or_cancel() {
+            if !shared_thread.claim_or_cancelled() {
                 let _ = done_tx.send(RunnerDone::CancelledBeforeLaunch);
                 return;
             }
             let _ = start_tx.send(());
+            shared_thread.mark_launch_invoked();
             let start = Instant::now();
             let result = run_command_timeout_for_test(cmd, limit);
             let _ = done_tx.send(RunnerDone::Finished {
@@ -714,11 +757,12 @@ impl GatedRunner {
         let (start_tx, start_rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
         let join = std::thread::spawn(move || {
-            if !shared_thread.wait_until_go_or_cancel() {
+            if !shared_thread.claim_or_cancelled() {
                 let _ = done_tx.send(RunnerDone::CancelledBeforeLaunch);
                 return;
             }
             let _ = start_tx.send(());
+            shared_thread.mark_launch_invoked();
             let start = Instant::now();
             while start.elapsed() < stall {
                 if shared_thread.cancel_work.load(Ordering::SeqCst) {
@@ -858,6 +902,46 @@ fn await_watchdog_after_start(
     }
 }
 
+fn capture_observe_bound(command_limit: Duration) -> Duration {
+    command_limit
+        .checked_sub(OBSERVE_MARGIN)
+        .expect("command_limit must exceed OBSERVE_MARGIN")
+}
+
+/// Shared positive/negative predicate.
+/// Sample order: PID absence, holder alive, runner pending, clock within bound,
+/// then ACK-success exit marker (rejects helper ACK-timeout exit 14).
+fn predeadline_acked_reap_holds(
+    helper_pid: i32,
+    holder: &mut PipeWriterChild,
+    runner: &mut GatedRunner,
+    exit_marker: &Path,
+    launch_start: Instant,
+    observe_bound: Duration,
+) -> Result<bool, String> {
+    if proc_exists(helper_pid) {
+        return Ok(false);
+    }
+    if !holder.is_running() {
+        return Ok(false);
+    }
+    match runner.try_recv()? {
+        None => {}
+        Some(done) => {
+            return Err(format!(
+                "runner finished before pre-deadline milestone: {done:?}"
+            ));
+        }
+    }
+    if launch_start.elapsed() >= observe_bound {
+        return Ok(false);
+    }
+    let Ok(marker) = fs::read_to_string(exit_marker) else {
+        return Ok(false);
+    };
+    Ok(marker.contains("acked_exit"))
+}
+
 fn wait_readers_idle(bound: Duration) -> Result<(), String> {
     let start = Instant::now();
     while active_pipe_readers() > 0 {
@@ -893,12 +977,14 @@ fn retained_pipe_reader_lifetime_is_bounded() {
     let mut holder =
         PipeWriterChild::spawn(&ready, &ack, cleanup_log.clone(), 2000, 8000).expect("holder");
 
-    let command_limit = Duration::from_secs(3);
+    let command_limit = Duration::from_secs(4);
+    let observe_bound = capture_observe_bound(command_limit);
     let mut cmd = fixture_command("retained_helper");
     cmd.env("READY_FILE", &ready)
         .env("ACK_FILE", &ack)
         .env("EXIT_MARKER", &exit_marker)
-        .env("ACK_BOUND_MS", "2000");
+        // Far beyond observe_bound so ACK-timeout exit 14 cannot satisfy the milestone.
+        .env("ACK_BOUND_MS", "30000");
 
     let mut runner = GatedRunner::spawn_command(cmd, command_limit);
     let launch_start = Instant::now();
@@ -913,26 +999,28 @@ fn retained_pipe_reader_lifetime_is_bounded() {
         .expect("pid");
     poll_file_nonempty(&ack, Duration::from_secs(2)).expect("holder ACK (both ends acquired)");
 
-    // Milestone: helper PID reaped while runner still awaits capture, before
-    // the runner deadline, while the holder keeps both write ends open.
-    let mut saw_predeadline_reap = false;
-    let observe_bound = command_limit
-        .checked_sub(Duration::from_millis(400))
-        .unwrap_or(Duration::from_millis(500));
+    // Milestone via shared predicate (ordered samples + ACK-success marker).
+    let mut saw = false;
     while launch_start.elapsed() < observe_bound {
-        let runner_pending = matches!(runner.try_recv().expect("recv"), None);
-        if !proc_exists(helper_pid) && runner_pending && holder.is_running() {
-            saw_predeadline_reap = true;
+        if predeadline_acked_reap_holds(
+            helper_pid,
+            &mut holder,
+            &mut runner,
+            &exit_marker,
+            launch_start,
+            observe_bound,
+        )
+        .expect("predicate")
+        {
+            saw = true;
             break;
-        }
-        if !runner_pending {
-            panic!("runner finished before pre-deadline helper-reap milestone");
         }
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(
-        saw_predeadline_reap,
-        "helper {helper_pid} must be reaped while capture still awaits and before runner deadline; holder_alive={} marker={}",
+        saw,
+        "helper {helper_pid} must meet predeadline_acked_reap_holds before {:?}; holder_alive={} marker={}",
+        observe_bound,
         holder.is_running(),
         exit_marker.exists()
     );
@@ -943,7 +1031,7 @@ fn retained_pipe_reader_lifetime_is_bounded() {
     );
 
     let done = runner
-        .wait_finished(Duration::from_secs(5))
+        .wait_finished(Duration::from_secs(6))
         .expect("runner completes after capture await");
     let RunnerDone::Finished { result, elapsed } = done else {
         panic!("unexpected runner done: {done:?}");
@@ -1061,11 +1149,12 @@ fn retained_pipe_ignored_ack_cannot_meet_predeadline_exit() {
     let _ = fs::remove_file(&ack);
     let _ = fs::remove_file(&exit_marker);
 
-    // Same holder setup: acquires both write ends and sends ACK.
     let mut holder =
         PipeWriterChild::spawn(&ready, &ack, cleanup_log.clone(), 2000, 8000).expect("holder");
 
-    let command_limit = Duration::from_secs(2);
+    // Same observation bound / command limit as the positive case.
+    let command_limit = Duration::from_secs(4);
+    let observe_bound = capture_observe_bound(command_limit);
     let mut cmd = fixture_command("retained_helper_ignore_ack");
     cmd.env("READY_FILE", &ready)
         .env("ACK_FILE", &ack)
@@ -1085,32 +1174,44 @@ fn retained_pipe_ignored_ack_cannot_meet_predeadline_exit() {
         .expect("pid");
     poll_file_nonempty(&ack, Duration::from_secs(2)).expect("holder ACK sent");
 
-    // Positive milestone must NOT hold: helper ignores ACK and stays alive
-    // through the pre-deadline window while capture awaits.
-    let observe_bound = command_limit
-        .checked_sub(Duration::from_millis(300))
-        .unwrap_or(Duration::from_millis(400));
-    let mut saw_predeadline_reap = false;
     while launch_start.elapsed() < observe_bound {
-        let runner_pending = matches!(runner.try_recv().expect("recv"), None);
-        if !proc_exists(helper_pid) && runner_pending && holder.is_running() {
-            saw_predeadline_reap = true;
-            break;
-        }
+        assert!(
+            proc_exists(helper_pid),
+            "ignored-ACK helper must stay alive through observe_bound"
+        );
+        assert!(
+            holder.is_running(),
+            "holder must stay alive through observe_bound; stderr={}",
+            holder.read_stderr()
+        );
+        let holds = predeadline_acked_reap_holds(
+            helper_pid,
+            &mut holder,
+            &mut runner,
+            &exit_marker,
+            launch_start,
+            observe_bound,
+        )
+        .expect("predicate");
+        assert!(
+            !holds,
+            "ignored-ACK must keep shared positive predicate false"
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(
-        !saw_predeadline_reap,
-        "ignored-ACK helper must not meet positive pre-deadline exit assertion"
-    );
-    assert!(
-        proc_exists(helper_pid) || !holder.is_running() || runner.finished,
-        "helper should still be alive pre-deadline (or race already past); pid={helper_pid}"
-    );
     assert!(!exit_marker.exists(), "ignore-ack must not write acked_exit");
 
-    let _ = runner.wait_finished(Duration::from_secs(4));
-    let _ = holder.teardown("ignore_ack_cleanup");
+    let done = runner
+        .wait_finished(Duration::from_secs(6))
+        .expect("runner completion");
+    assert!(
+        matches!(done, RunnerDone::Finished { .. }),
+        "expected Finished, got {done:?}"
+    );
+    let receipt = holder
+        .teardown("ignore_ack_cleanup")
+        .expect("holder teardown");
+    assert!(receipt.writers_gone);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -1125,6 +1226,37 @@ fn gated_runner_cancel_before_launch() {
     assert!(
         matches!(done, RunnerDone::CancelledBeforeLaunch),
         "expected CancelledBeforeLaunch, got {done:?}"
+    );
+    assert!(!runner.started);
+}
+
+#[test]
+fn cancel_after_release_before_claim_never_invokes_launch() {
+    let mut runner = GatedRunner::spawn_stall(Duration::from_secs(30));
+    // Deterministic gate: release while claim is blocked, then cancel.
+    runner.shared.set_block_claim(true);
+    runner.release_launch().expect("release");
+    let start = Instant::now();
+    while runner.shared.phase() != LaunchPhase::Released {
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "worker never observed Released"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    runner.request_cancel();
+    assert_eq!(runner.shared.phase(), LaunchPhase::Cancelled);
+    runner.shared.set_block_claim(false);
+    let done = runner
+        .wait_finished(Duration::from_secs(2))
+        .expect("cancelled before claim");
+    assert!(
+        matches!(done, RunnerDone::CancelledBeforeLaunch),
+        "expected CancelledBeforeLaunch, got {done:?}"
+    );
+    assert!(
+        !runner.shared.launch_was_invoked(),
+        "launch callback must never run after release-before-claim cancel"
     );
     assert!(!runner.started);
 }
