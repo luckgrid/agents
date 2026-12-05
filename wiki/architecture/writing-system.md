@@ -5,7 +5,7 @@ title: Writing System and portable writing capabilities
 summary: "Proposed boundary between portable writing methods, applied communication profiles, wiki governance and a future Writing System workspace; P8–P10 evidence gates."
 status: proposed
 created: 2026-12-04
-updated: 2026-12-04
+updated: 2026-12-05
 related: [AS-ADR-0003, AS-ARCH-SKILL-CAPABILITY-EVOLUTION, AS-PROGRAM, AS-REC-2026-12-04-WRITING-SYSTEM]
 ---
 
@@ -17,7 +17,7 @@ The accepted direction is [AS-ADR-0003 D5/D6](../records/decisions/0003-portable
 
 | Layer | Responsibility |
 | --- | --- |
-| Agents | Portable writing, revision, review, logical expression and contextual methods |
+| Agents | Portable writing, revision, review, logical expression and contextual methods; reusable tools, libraries, packages and services where justified |
 | Wiki | Knowledge structure, identity, metadata, links, records, state and local governance |
 | Workspace handoff | Operational artifact schema, exact candidate identity, evidence, recovery and publication constraints |
 | Future Writing System | Applied contracts, profile composition, authoring resources, document operations, assurance and rendering interfaces |
@@ -80,6 +80,12 @@ Trace logic to requirements and tests. No compiler, semantic lowering, runtime o
 Start with one `write` router. Proposed modes: `brief` (resolve context), `draft` (compose), `revise` (preserve meaning while editing), `technical` (explain, instruct, specify and express logic), `creative` (develop expression) and `review` (assess fidelity and suitability). Split independently invocable leaves only when observed use justifies it. See the [handoff asset](../../assets/writing-system/2026-12-04/operator-handoff.md) for draft method details.
 
 Prove composition with wiki writing and workspace handoffs before introducing required cross-folder loads. Those consumers retain all their existing contracts. P11 shared resource packaging has its own gate; these P9 examples do not change it.
+
+## Layered processing and model allocation (proposed)
+
+The December 5 owner follow-up expands the design beyond skills: use deterministic tools for exact processing, semantic retrieval for relevance, bounded decision models for typed judgments, reasoning models for synthesis and generative models for expression. A versioned evidence/brief representation can bridge these layers without replacing the underlying sources. Prefer Rust for new reusable processing code where appropriate; strong types enforce structural invariants, not factual truth or editorial quality.
+
+See the [research addendum](../../assets/writing-system/2026-12-04/layered-processing-and-model-allocation.md) for candidate layers, Jev-style decisions, routing alternatives, proposed IR and benchmark design. Model routing and Frugal integration are experimental; no required dependencies, new runtime, service or model provider are selected. Keep permission and assurance independent of probabilistic judgments. The objective is cost per accepted artifact subject to fidelity and quality floors, not minimum token count. The original Deep Research article is pending separate intake; see the [asset index](../../assets/writing-system/2026-12-04/README.md).
 
 ## Evidence and adoption gates
 

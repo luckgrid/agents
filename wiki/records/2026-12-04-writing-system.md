@@ -5,7 +5,7 @@ title: Writing System source reconciliation and skill planning
 summary: "Owner direction, preliminary private-source audit, proposed public writing capability and P8–P10 handoff; no private corpus publication or runtime admission."
 status: active
 created: 2026-12-04
-updated: 2026-12-04
+updated: 2026-12-05
 related: [AS-ADR-0003, AS-REC-2026-11-24-SKILL-SYSTEM-PLANNING, AS-ARCH-WRITING-SYSTEM, AS-PROGRAM, AS-STATE]
 ---
 
@@ -40,6 +40,10 @@ No newer Writing System main-tree change was found after the planning citation. 
 See the [architecture](../architecture/writing-system.md) for compositional taxonomy, technical expression, brand boundaries and the candidate six-mode router. A generic greenfield P9 draft may proceed with named gaps, subject to owner scope and qualification. Keep a hard gate on structural or source-derived normative claims and private disclosures. P10 waits for P8 and relevant P9 contracts.
 
 The original session prepared a private corpus-staging utility, private operator packet and unqualified generic skill draft. The public repository retains only the sanitized [handoff](../../assets/writing-system/2026-12-04/operator-handoff.md), [draft method outline](../../assets/writing-system/2026-12-04/write-candidate.md) and [owner-side staging utility](../../assets/writing-system/2026-12-04/stage-corpus.py). The script is not a skill or approved transfer route. Full private material remains outside this repository.
+
+## December 5 follow-up
+
+The owner requested preservation of the completed Deep Research article as a PR asset and identified an additional optimization direction: deterministic utilities, semantic and bounded decision models, and task-appropriate reasoning models can prepare information for high-quality profile-aware writing. Rust is preferred for reusable processing code where appropriate; Agents may contain tools, packages and services as well as skills. See the [layered processing research addendum](../../assets/writing-system/2026-12-04/layered-processing-and-model-allocation.md). The completed article was not accessible to the follow-up session; [original report intake](../../assets/writing-system/2026-12-04/README.md) remains pending, with disclosure and rights review required before public inclusion. The addendum is original follow-up research, not a replacement for the article. No new dependency or runtime admission follows.
 
 ## What's next
 

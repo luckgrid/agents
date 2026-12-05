@@ -124,6 +124,8 @@ Follow D5/D6 and the existing dependency-driven planning IDs. The [Writing Syste
 
 Use the [operator handoff](../assets/writing-system/2026-12-04/operator-handoff.md) and non-installed [method outline](../assets/writing-system/2026-12-04/write-candidate.md). Keep P11 separate; no additional namespace registration until the first actual skill. A future Writing System workspace may graduate applied resources only when evidence supports it.
 
+The [December 5 layered-processing addendum](../assets/writing-system/2026-12-04/layered-processing-and-model-allocation.md) proposes typed evidence and brief representations, bounded decision models, cost-aware routing and profile-aware composition. Treat these as model-agnostic research and fixture candidates for P9, with a possible M8 Frugal connection, not new prerequisites or an admitted runtime. Preserve the completed Deep Research article separately after original export and public-disclosure review; intake remains pending.
+
 ## The module shape
 
 Every module follows the [Agent Skills format](https://agentskills.io/specification) and its progressive disclosure: the name and description load at startup, the whole `SKILL.md` loads when the skill is activated, and files under `references/` load only when a task needs them. The specification says to keep `SKILL.md` under 500 lines and file references one level deep.
