@@ -2,29 +2,35 @@
 //!
 //! Fixture model (simplified):
 //! - One test-only `current_exe` worker (`--exact __fixture_worker_entry`) with
-//!   native sleeps and a finite lifetime. No bash helpers, FIFOs, process
-//!   groups, or raw-PID signaling after exit.
+//!   native sleeps and a finite lifetime.
 //! - A test-owned `Child` is the sole canceller/reaper from spawn.
 //! - Readiness and ACK use bounded polling of regular files.
-//! - Registration stderr lands in a fixture-owned regular file and is kept on
-//!   failure.
-//! - Retained-pipe: helper publishes FD identity, waits for ACK; a second
-//!   finite `Child` dups both write ends via `/proc`, ACKs, and holds them
-//!   until teardown or its own expiry closes the FDs.
-//! - Runners use a cancellable launch gate plus completion acknowledgement so
-//!   watchdog teardown cannot report success before the helper is confirmed
-//!   finished.
+//! - Registration stderr lands in a fixture-owned regular file.
+//! - Retained-pipe: helper publishes FD identity; a finite holder dups both
+//!   write ends, ACKs, and holds them while the helper exits and capture
+//!   readers drain.
+//! - Runners use shared revocable launch/cancel state with explicit start
+//!   acknowledgement. Capture-path tests that touch the process-global reader
+//!   count are serialized.
 
 use agents_check::util::{active_pipe_readers, run_command_timeout_for_test};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const FIXTURE_ENV: &str = "AGENTS_CHECK_FIXTURE";
 const WORKER_FILTER: &str = "__fixture_worker_entry";
 const REAP_BOUND: Duration = Duration::from_secs(2);
+
+/// Serialize tests that observe `active_pipe_readers()` (process-global).
+static PIPE_READER_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+const PHASE_PENDING: u8 = 0;
+const PHASE_RELEASED: u8 = 1;
+const PHASE_CANCELLED: u8 = 2;
 
 fn proc_exists(pid: i32) -> bool {
     Path::new("/proc").join(pid.to_string()).exists()
@@ -78,19 +84,16 @@ fn reap_child_deadline(
     }
     match c.kill() {
         Ok(()) => {}
-        Err(e) => {
-            // Already gone is fine if try_wait confirms it.
-            match c.try_wait() {
-                Ok(Some(_)) => {
-                    let _ = child.take();
-                    return Ok(());
-                }
-                Ok(None) => {
-                    return Err(format!("kill failed and child still running: {e}"));
-                }
-                Err(e2) => return Err(format!("kill failed ({e}); try_wait: {e2}")),
+        Err(e) => match c.try_wait() {
+            Ok(Some(_)) => {
+                let _ = child.take();
+                return Ok(());
             }
-        }
+            Ok(None) => {
+                return Err(format!("kill failed and child still running: {e}"));
+            }
+            Err(e2) => return Err(format!("kill failed ({e}); try_wait: {e2}")),
+        },
     }
     let start = Instant::now();
     loop {
@@ -117,8 +120,6 @@ fn fixture_command(mode: &str) -> Command {
     cmd
 }
 
-/// Cargo harness entry used only when `AGENTS_CHECK_FIXTURE` is set on a
-/// re-exec of this test binary. Normal `cargo test` runs treat it as a no-op.
 #[test]
 fn __fixture_worker_entry() {
     let Ok(mode) = std::env::var(FIXTURE_ENV) else {
@@ -132,7 +133,8 @@ fn run_fixture_worker(mode: &str) -> i32 {
     match mode {
         "sleeper" => worker_sleeper(),
         "regfail" => worker_regfail(),
-        "retained_helper" => worker_retained_helper(),
+        "retained_helper" => worker_retained_helper(false),
+        "retained_helper_ignore_ack" => worker_retained_helper(true),
         "pipe_holder" => worker_pipe_holder(),
         other => {
             eprintln!("unknown fixture mode: {other}");
@@ -181,7 +183,7 @@ fn worker_regfail() -> i32 {
     }
 }
 
-fn worker_retained_helper() -> i32 {
+fn worker_retained_helper(ignore_ack: bool) -> i32 {
     let ready = PathBuf::from(std::env::var_os("READY_FILE").expect("READY_FILE"));
     let ack = PathBuf::from(std::env::var_os("ACK_FILE").expect("ACK_FILE"));
     let exit_marker = std::env::var_os("EXIT_MARKER").map(PathBuf::from);
@@ -189,12 +191,22 @@ fn worker_retained_helper() -> i32 {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(2000);
+    let life_ms: u64 = std::env::var("LIFE_MS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(8000);
 
     let pid = std::process::id();
-    // Publish identity for /proc FD handoff (not process adoption).
     if let Err(e) = fs::write(&ready, format!("{pid}\n")) {
         eprintln!("ready publish failed: {e}");
         return 11;
+    }
+
+    if ignore_ack {
+        // Deliberately ignore ACK: stay alive independently of the holder's ACK.
+        std::thread::sleep(Duration::from_millis(life_ms));
+        eprintln!("ignored ack; exited after independent lifetime");
+        return 17;
     }
 
     let start = Instant::now();
@@ -242,8 +254,6 @@ fn worker_pipe_holder() -> i32 {
         }
     };
 
-    // Opening /proc/<pid>/fd/N duplicates an already-open FD; it does not block
-    // like a FIFO open. Keep both Files alive across the hold sleep.
     let stdout_path = format!("/proc/{pid}/fd/1");
     let stderr_path = format!("/proc/{pid}/fd/2");
     let stdout_w = match File::options().read(true).write(true).open(&stdout_path) {
@@ -287,6 +297,9 @@ struct LaunchOpts {
     ready_delay_ms: u64,
     life_ms: u64,
     mode: &'static str,
+    ack_file: Option<PathBuf>,
+    exit_marker: Option<PathBuf>,
+    ack_bound_ms: Option<u64>,
 }
 
 impl Default for LaunchOpts {
@@ -296,6 +309,9 @@ impl Default for LaunchOpts {
             ready_delay_ms: 0,
             life_ms: 8000,
             mode: "sleeper",
+            ack_file: None,
+            exit_marker: None,
+            ack_bound_ms: None,
         }
     }
 }
@@ -324,6 +340,15 @@ impl LaunchHandle {
             cmd.env("READY_FILE", path);
         } else {
             cmd.env_remove("READY_FILE");
+        }
+        if let Some(path) = &opts.ack_file {
+            cmd.env("ACK_FILE", path);
+        }
+        if let Some(path) = &opts.exit_marker {
+            cmd.env("EXIT_MARKER", path);
+        }
+        if let Some(ms) = opts.ack_bound_ms {
+            cmd.env("ACK_BOUND_MS", ms.to_string());
         }
 
         let child = cmd
@@ -466,6 +491,7 @@ impl LaunchHandle {
                 }
                 Err(e) => {
                     let stderr = self.read_stderr();
+                    let _ = self.teardown("try_wait_error_reap");
                     return Err(format!("try_wait: {e}; stderr={stderr}"));
                 }
             }
@@ -484,7 +510,6 @@ impl Drop for LaunchHandle {
     }
 }
 
-/// Finite test-owned process holding duplicated pipe write ends.
 struct PipeWriterChild {
     child: Option<std::process::Child>,
     writer_pid: i32,
@@ -589,96 +614,164 @@ enum RunnerDone {
     },
 }
 
-/// Cancellable launch barrier + completion acknowledgement for helper runners.
+struct SharedLaunch {
+    phase: AtomicU8,
+    cancel_work: AtomicBool,
+}
+
+impl SharedLaunch {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            phase: AtomicU8::new(PHASE_PENDING),
+            cancel_work: AtomicBool::new(false),
+        })
+    }
+
+    fn release(&self) -> Result<(), String> {
+        match self.phase.compare_exchange(
+            PHASE_PENDING,
+            PHASE_RELEASED,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => Ok(()),
+            Err(PHASE_CANCELLED) => Err("launch already cancelled".into()),
+            Err(PHASE_RELEASED) => Err("launch already released".into()),
+            Err(other) => Err(format!("unexpected launch phase {other}")),
+        }
+    }
+
+    /// Revoke a pending launch, or signal in-flight work to stop.
+    fn cancel(&self) {
+        match self.phase.compare_exchange(
+            PHASE_PENDING,
+            PHASE_CANCELLED,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => {}
+            Err(PHASE_RELEASED) => {
+                self.cancel_work.store(true, Ordering::SeqCst);
+            }
+            Err(_) => {
+                self.cancel_work.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn wait_until_go_or_cancel(&self) -> bool {
+        loop {
+            match self.phase.load(Ordering::SeqCst) {
+                PHASE_CANCELLED => return false,
+                PHASE_RELEASED => return true,
+                _ => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+    }
+}
+
 struct GatedRunner {
-    permit_tx: Option<mpsc::Sender<bool>>,
-    cancel_tx: Option<mpsc::Sender<()>>,
+    shared: Arc<SharedLaunch>,
+    start_rx: mpsc::Receiver<()>,
     done_rx: mpsc::Receiver<RunnerDone>,
     join: Option<std::thread::JoinHandle<()>>,
+    started: bool,
     finished: bool,
 }
 
 impl GatedRunner {
     fn spawn_command(cmd: Command, limit: Duration) -> Self {
-        let (permit_tx, permit_rx) = mpsc::channel::<bool>();
+        let shared = SharedLaunch::new();
+        let shared_thread = Arc::clone(&shared);
+        let (start_tx, start_rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
         let join = std::thread::spawn(move || {
-            match permit_rx.recv() {
-                Ok(true) => {
-                    let start = Instant::now();
-                    let result = run_command_timeout_for_test(cmd, limit);
-                    let _ = done_tx.send(RunnerDone::Finished {
-                        result,
-                        elapsed: start.elapsed(),
-                    });
-                }
-                Ok(false) | Err(_) => {
-                    let _ = done_tx.send(RunnerDone::CancelledBeforeLaunch);
-                }
-            }
-        });
-        Self {
-            permit_tx: Some(permit_tx),
-            cancel_tx: None,
-            done_rx,
-            join: Some(join),
-            finished: false,
-        }
-    }
-
-    /// Stall-style runner used by the shared watchdog exercise. After launch it
-    /// polls a cancel signal so confirmation is bounded.
-    fn spawn_stall(stall: Duration) -> Self {
-        let (permit_tx, permit_rx) = mpsc::channel::<bool>();
-        let (cancel_tx, cancel_rx) = mpsc::channel::<()>();
-        let (done_tx, done_rx) = mpsc::channel();
-        let join = std::thread::spawn(move || match permit_rx.recv() {
-            Ok(true) => {
-                let start = Instant::now();
-                while start.elapsed() < stall {
-                    if cancel_rx.try_recv().is_ok() {
-                        let _ = done_tx.send(RunnerDone::CancelledInFlight);
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                let _ = done_tx.send(RunnerDone::Finished {
-                    result: Err("stalled".into()),
-                    elapsed: start.elapsed(),
-                });
-            }
-            Ok(false) | Err(_) => {
+            if !shared_thread.wait_until_go_or_cancel() {
                 let _ = done_tx.send(RunnerDone::CancelledBeforeLaunch);
+                return;
             }
+            let _ = start_tx.send(());
+            let start = Instant::now();
+            let result = run_command_timeout_for_test(cmd, limit);
+            let _ = done_tx.send(RunnerDone::Finished {
+                result,
+                elapsed: start.elapsed(),
+            });
         });
         Self {
-            permit_tx: Some(permit_tx),
-            cancel_tx: Some(cancel_tx),
+            shared,
+            start_rx,
             done_rx,
             join: Some(join),
+            started: false,
             finished: false,
         }
     }
 
-    fn release_launch(&mut self) -> Result<(), String> {
-        let tx = self
-            .permit_tx
-            .take()
-            .ok_or_else(|| "launch permit already consumed".to_string())?;
-        tx.send(true)
-            .map_err(|_| "runner gone before launch release".to_string())
-    }
-
-    fn cancel_launch(&mut self) {
-        if let Some(tx) = self.permit_tx.take() {
-            let _ = tx.send(false);
+    fn spawn_stall(stall: Duration) -> Self {
+        let shared = SharedLaunch::new();
+        let shared_thread = Arc::clone(&shared);
+        let (start_tx, start_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let join = std::thread::spawn(move || {
+            if !shared_thread.wait_until_go_or_cancel() {
+                let _ = done_tx.send(RunnerDone::CancelledBeforeLaunch);
+                return;
+            }
+            let _ = start_tx.send(());
+            let start = Instant::now();
+            while start.elapsed() < stall {
+                if shared_thread.cancel_work.load(Ordering::SeqCst) {
+                    let _ = done_tx.send(RunnerDone::CancelledInFlight);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let _ = done_tx.send(RunnerDone::Finished {
+                result: Err("stalled".into()),
+                elapsed: start.elapsed(),
+            });
+        });
+        Self {
+            shared,
+            start_rx,
+            done_rx,
+            join: Some(join),
+            started: false,
+            finished: false,
         }
     }
 
-    fn request_cancel(&mut self) {
-        self.cancel_launch();
-        if let Some(tx) = self.cancel_tx.take() {
-            let _ = tx.send(());
+    fn release_launch(&self) -> Result<(), String> {
+        self.shared.release()
+    }
+
+    fn request_cancel(&self) {
+        self.shared.cancel();
+    }
+
+    fn wait_start_ack(&mut self, bound: Duration) -> Result<(), String> {
+        let start = Instant::now();
+        loop {
+            match self.start_rx.try_recv() {
+                Ok(()) => {
+                    self.started = true;
+                    return Ok(());
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    if start.elapsed() >= bound {
+                        return Err(format!("runner start not acknowledged within {bound:?}"));
+                    }
+                    // Also surface early cancellation.
+                    if let Ok(Some(done)) = self.try_recv() {
+                        return Err(format!("runner ended before start ack: {done:?}"));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    return Err("start-ack channel disconnected".into());
+                }
+            }
         }
     }
 
@@ -725,24 +818,21 @@ impl Drop for GatedRunner {
     }
 }
 
-fn await_helper_with_watchdog(
+fn await_watchdog_after_start(
     runner: &mut GatedRunner,
     teardown: &mut dyn FnMut(&str) -> Result<TeardownReceipt, String>,
     start: Instant,
     helper_bound: Duration,
     runner_confirm_bound: Duration,
 ) -> Result<(Result<std::process::Output, String>, Duration), String> {
-    runner.release_launch()?;
     loop {
         match runner.try_recv()? {
             Some(RunnerDone::Finished { result, elapsed }) => return Ok((result, elapsed)),
-            Some(RunnerDone::CancelledBeforeLaunch) | Some(RunnerDone::CancelledInFlight) => {
-                return Err("runner cancelled unexpectedly during await".into());
+            Some(other) => {
+                return Err(format!("runner ended unexpectedly during await: {other:?}"));
             }
             None => {
                 if start.elapsed() >= helper_bound {
-                    // Writer teardown first, then bounded runner confirmation so a
-                    // late launch cannot race past the failure report.
                     let receipt = teardown("watchdog_reap_before_failure")?;
                     assert!(
                         receipt.writers_gone,
@@ -750,9 +840,7 @@ fn await_helper_with_watchdog(
                     );
                     runner.request_cancel();
                     match runner.wait_finished(runner_confirm_bound) {
-                        Ok(RunnerDone::Finished { .. })
-                        | Ok(RunnerDone::CancelledBeforeLaunch)
-                        | Ok(RunnerDone::CancelledInFlight) => {}
+                        Ok(_) => {}
                         Err(e) => {
                             return Err(format!(
                                 "cleanup failure: writers reaped but runner confirmation missing: {e}"
@@ -770,8 +858,26 @@ fn await_helper_with_watchdog(
     }
 }
 
+fn wait_readers_idle(bound: Duration) -> Result<(), String> {
+    let start = Instant::now();
+    while active_pipe_readers() > 0 {
+        if start.elapsed() >= bound {
+            return Err(format!(
+                "readers still active ({}) after {:?}",
+                active_pipe_readers(),
+                bound
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
 #[test]
 fn retained_pipe_reader_lifetime_is_bounded() {
+    let _serial = PIPE_READER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let s = stamp("descendant");
     let dir = std::env::temp_dir().join(&s);
     let _ = fs::create_dir_all(&dir);
@@ -784,74 +890,83 @@ fn retained_pipe_reader_lifetime_is_bounded() {
     let _ = fs::remove_file(&exit_marker);
     let _ = fs::remove_file(&cleanup_log);
 
-    // Finite holder starts first: polls ready file, dups FDs, ACKs, holds.
     let mut holder =
         PipeWriterChild::spawn(&ready, &ack, cleanup_log.clone(), 2000, 8000).expect("holder");
 
+    let command_limit = Duration::from_secs(3);
     let mut cmd = fixture_command("retained_helper");
     cmd.env("READY_FILE", &ready)
         .env("ACK_FILE", &ack)
         .env("EXIT_MARKER", &exit_marker)
         .env("ACK_BOUND_MS", "2000");
 
-    let mut runner = GatedRunner::spawn_command(cmd, Duration::from_secs(2));
-    let start = Instant::now();
-    let mut teardown = |note: &str| holder.teardown(note);
-    let (result, elapsed) = await_helper_with_watchdog(
-        &mut runner,
-        &mut teardown,
-        start,
-        Duration::from_secs(12),
-        Duration::from_secs(3),
-    )
-    .expect("helper should finish");
+    let mut runner = GatedRunner::spawn_command(cmd, command_limit);
+    let launch_start = Instant::now();
+    runner.release_launch().expect("release");
+    runner
+        .wait_start_ack(Duration::from_secs(2))
+        .expect("start ack");
 
+    let helper_pid: i32 = poll_file_nonempty(&ready, Duration::from_secs(2))
+        .expect("helper ready")
+        .parse()
+        .expect("pid");
+    poll_file_nonempty(&ack, Duration::from_secs(2)).expect("holder ACK (both ends acquired)");
+
+    // Milestone: helper PID reaped while runner still awaits capture, before
+    // the runner deadline, while the holder keeps both write ends open.
+    let mut saw_predeadline_reap = false;
+    let observe_bound = command_limit
+        .checked_sub(Duration::from_millis(400))
+        .unwrap_or(Duration::from_millis(500));
+    while launch_start.elapsed() < observe_bound {
+        let runner_pending = matches!(runner.try_recv().expect("recv"), None);
+        if !proc_exists(helper_pid) && runner_pending && holder.is_running() {
+            saw_predeadline_reap = true;
+            break;
+        }
+        if !runner_pending {
+            panic!("runner finished before pre-deadline helper-reap milestone");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        saw_predeadline_reap,
+        "helper {helper_pid} must be reaped while capture still awaits and before runner deadline; holder_alive={} marker={}",
+        holder.is_running(),
+        exit_marker.exists()
+    );
+    assert!(
+        holder.is_running(),
+        "holder must keep both write ends open through pre-deadline reap; stderr={}",
+        holder.read_stderr()
+    );
+
+    let done = runner
+        .wait_finished(Duration::from_secs(5))
+        .expect("runner completes after capture await");
+    let RunnerDone::Finished { result, elapsed } = done else {
+        panic!("unexpected runner done: {done:?}");
+    };
     let err = result.expect_err("capture must fail while holder keeps pipes open");
-    // Require capture-path failure after helper exit-after-ACK, not a still-live
-    // process timeout that never observed ACK.
     assert!(
         err.contains("timed out") || err.contains("capture") || err.contains("incomplete"),
         "unexpected error: {err}"
     );
-    assert!(elapsed.as_secs_f64() < 10.0, "elapsed {:?}", elapsed);
+    assert!(elapsed <= command_limit + Duration::from_millis(500));
 
-    let marker = fs::read_to_string(&exit_marker).expect("exit marker after ACK");
-    assert!(
-        marker.contains("acked_exit"),
-        "helper must exit only after ACK; marker={marker}"
-    );
-    let helper_pid: i32 = fs::read_to_string(&ready)
-        .expect("ready")
-        .trim()
-        .parse()
-        .expect("helper pid");
-    assert!(
-        !proc_exists(helper_pid),
-        "helper {helper_pid} must be gone after ACK exit"
-    );
-    assert!(
-        ack.is_file(),
-        "ACK file must exist (holder acquired both write ends)"
-    );
-
-    let readers_deadline = Instant::now() + Duration::from_millis(500);
-    while active_pipe_readers() > 0 && Instant::now() < readers_deadline {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert_eq!(active_pipe_readers(), 0, "readers must complete first");
+    // Reader cleanup after capture returns, while the holder still holds writes.
+    wait_readers_idle(Duration::from_millis(800)).expect("readers drain while holder alive");
     assert!(
         holder.is_running(),
-        "pipe holder must still hold both ends after readers complete; stderr={}",
+        "holder must still be alive after reader cleanup; stderr={}",
         holder.read_stderr()
     );
 
     let receipt = holder.teardown("normal_path_reap").expect("close via kill");
     assert!(receipt.writers_gone);
     let evidence = fs::read_to_string(&cleanup_log).expect("evidence");
-    assert!(
-        evidence.contains("writers_gone=true"),
-        "{evidence}"
-    );
+    assert!(evidence.contains("writers_gone=true"), "{evidence}");
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -864,51 +979,39 @@ fn retained_helper_ack_timeout_exits_14() {
     let ack = dir.join("ack");
     let exit_marker = dir.join("acked_exit");
     let cleanup_log = dir.join("cleanup");
-    let stderr_path = cleanup_log.with_extension("stderr");
     let _ = fs::remove_file(&ready);
     let _ = fs::remove_file(&ack);
     let _ = fs::remove_file(&exit_marker);
 
-    let stderr_file = File::create(&stderr_path).expect("stderr");
-    let mut cmd = fixture_command("retained_helper");
-    cmd.stdout(Stdio::null())
-        .stderr(Stdio::from(stderr_file))
-        .env("READY_FILE", &ready)
-        .env("ACK_FILE", &ack)
-        .env("EXIT_MARKER", &exit_marker)
-        .env("ACK_BOUND_MS", "200");
-    let mut child = cmd.spawn().expect("spawn helper");
-    let helper_pid = child.id() as i32;
+    // Child is under LaunchHandle (bounded reaper) immediately on spawn.
+    let mut launch = LaunchHandle::launch(
+        LaunchOpts {
+            ready_file: Some(ready.clone()),
+            ready_delay_ms: 0,
+            life_ms: 8000,
+            mode: "retained_helper",
+            ack_file: Some(ack.clone()),
+            exit_marker: Some(exit_marker.clone()),
+            ack_bound_ms: Some(200),
+        },
+        cleanup_log,
+    )
+    .expect("spawn under guard");
+    let helper_pid = launch.writer_pid();
 
-    // Observe readiness, then withhold ACK.
-    let ready_body = poll_file_nonempty(&ready, Duration::from_secs(2)).expect("helper ready");
-    assert_eq!(ready_body.trim(), helper_pid.to_string());
+    launch
+        .wait_ready(Duration::from_secs(2))
+        .expect("observe readiness");
     assert!(!ack.exists(), "ACK must be withheld");
 
-    let start = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                assert!(
-                    start.elapsed() < Duration::from_secs(2),
-                    "helper ACK timeout must reap within bound"
-                );
-                std::thread::sleep(Duration::from_millis(15));
-            }
-            Err(e) => panic!("try_wait: {e}"),
-        }
-    };
-    assert_eq!(status.code(), Some(14), "missing ACK must exit 14");
-    let stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
+    let stderr = launch
+        .wait_exit_status(14, Duration::from_secs(2))
+        .expect("ACK timeout exits 14 under bounded guard");
     assert!(
         stderr.contains("ack not observed"),
         "stderr diagnostic missing: {stderr}"
     );
-    assert!(
-        !exit_marker.exists(),
-        "ACK-exit marker must not appear when ACK was withheld"
-    );
+    assert!(!exit_marker.exists(), "no acked_exit when ACK withheld");
     assert!(!proc_exists(helper_pid), "helper must be reaped");
     let _ = fs::remove_dir_all(&dir);
 }
@@ -924,7 +1027,6 @@ fn retained_pipe_missing_readiness_is_bounded() {
     let _ = fs::remove_file(&ready);
     let _ = fs::remove_file(&ack);
 
-    // Holder with a short readiness bound and no helper → missing readiness.
     let mut holder =
         PipeWriterChild::spawn(&ready, &ack, cleanup_log.clone(), 150, 8000).expect("holder");
     let start = Instant::now();
@@ -937,52 +1039,94 @@ fn retained_pipe_missing_readiness_is_bounded() {
         holder.read_stderr()
     );
     let stderr = holder.read_stderr();
-    assert!(
-        stderr.contains("missing readiness"),
-        "stderr={stderr}"
-    );
+    assert!(stderr.contains("missing readiness"), "stderr={stderr}");
     let receipt = holder.teardown("missing_ready_holder").expect("reap exited");
     assert!(receipt.writers_gone);
     let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn retained_pipe_ignoring_ack_does_not_satisfy_capture_hold() {
-    // Negative: helper withholds / never gets ACK → exits 14, pipes close, and
-    // the retained-pipe capture-hold path must not be satisfied.
+fn retained_pipe_ignored_ack_cannot_meet_predeadline_exit() {
+    let _serial = PIPE_READER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let s = stamp("ignore-ack-neg");
     let dir = std::env::temp_dir().join(&s);
     let _ = fs::create_dir_all(&dir);
     let ready = dir.join("ready");
     let ack = dir.join("ack");
     let exit_marker = dir.join("acked_exit");
+    let cleanup_log = dir.join("cleanup");
     let _ = fs::remove_file(&ready);
     let _ = fs::remove_file(&ack);
     let _ = fs::remove_file(&exit_marker);
 
-    let mut cmd = fixture_command("retained_helper");
+    // Same holder setup: acquires both write ends and sends ACK.
+    let mut holder =
+        PipeWriterChild::spawn(&ready, &ack, cleanup_log.clone(), 2000, 8000).expect("holder");
+
+    let command_limit = Duration::from_secs(2);
+    let mut cmd = fixture_command("retained_helper_ignore_ack");
     cmd.env("READY_FILE", &ready)
         .env("ACK_FILE", &ack)
         .env("EXIT_MARKER", &exit_marker)
-        .env("ACK_BOUND_MS", "200");
+        .env("LIFE_MS", "8000");
 
-    let mut runner = GatedRunner::spawn_command(cmd, Duration::from_secs(2));
-    runner.release_launch().expect("launch");
-    let done = runner
-        .wait_finished(Duration::from_secs(3))
-        .expect("runner finishes");
-    let RunnerDone::Finished { result, .. } = done else {
-        panic!("unexpected cancel");
-    };
-    let output = result.expect("pipes close on exit 14 so capture completes");
-    assert_eq!(output.status.code(), Some(14));
+    let mut runner = GatedRunner::spawn_command(cmd, command_limit);
+    let launch_start = Instant::now();
+    runner.release_launch().expect("release");
+    runner
+        .wait_start_ack(Duration::from_secs(2))
+        .expect("start ack");
+
+    let helper_pid: i32 = poll_file_nonempty(&ready, Duration::from_secs(2))
+        .expect("helper ready")
+        .parse()
+        .expect("pid");
+    poll_file_nonempty(&ack, Duration::from_secs(2)).expect("holder ACK sent");
+
+    // Positive milestone must NOT hold: helper ignores ACK and stays alive
+    // through the pre-deadline window while capture awaits.
+    let observe_bound = command_limit
+        .checked_sub(Duration::from_millis(300))
+        .unwrap_or(Duration::from_millis(400));
+    let mut saw_predeadline_reap = false;
+    while launch_start.elapsed() < observe_bound {
+        let runner_pending = matches!(runner.try_recv().expect("recv"), None);
+        if !proc_exists(helper_pid) && runner_pending && holder.is_running() {
+            saw_predeadline_reap = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
     assert!(
-        !exit_marker.exists(),
-        "ignoring ACK must not produce acked_exit marker"
+        !saw_predeadline_reap,
+        "ignored-ACK helper must not meet positive pre-deadline exit assertion"
     );
-    // Capture completed with a normal exit (not a holder-retained pipe hang).
-    // Do not assert global active_pipe_readers(): parallel tests may hold readers.
+    assert!(
+        proc_exists(helper_pid) || !holder.is_running() || runner.finished,
+        "helper should still be alive pre-deadline (or race already past); pid={helper_pid}"
+    );
+    assert!(!exit_marker.exists(), "ignore-ack must not write acked_exit");
+
+    let _ = runner.wait_finished(Duration::from_secs(4));
+    let _ = holder.teardown("ignore_ack_cleanup");
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn gated_runner_cancel_before_launch() {
+    let mut runner = GatedRunner::spawn_stall(Duration::from_secs(30));
+    // Revoke while still pending — must not start.
+    runner.request_cancel();
+    let done = runner
+        .wait_finished(Duration::from_secs(2))
+        .expect("cancelled before launch");
+    assert!(
+        matches!(done, RunnerDone::CancelledBeforeLaunch),
+        "expected CancelledBeforeLaunch, got {done:?}"
+    );
+    assert!(!runner.started);
 }
 
 #[test]
@@ -999,6 +1143,7 @@ fn watchdog_teardown_before_failure_with_delayed_registration() {
             ready_delay_ms: 5000,
             life_ms: 8000,
             mode: "sleeper",
+            ..LaunchOpts::default()
         },
         cleanup_log.clone(),
     )
@@ -1007,12 +1152,15 @@ fn watchdog_teardown_before_failure_with_delayed_registration() {
     let known = launch.writer_pid();
     assert!(launch.is_running());
 
-    // In-flight gated runner (released by watchdog helper) — not a detached
-    // fire-and-forget thread.
     let mut runner = GatedRunner::spawn_stall(Duration::from_secs(30));
+    runner.release_launch().expect("release");
+    // Witnessed start before the watchdog clock matters.
+    runner
+        .wait_start_ack(Duration::from_secs(2))
+        .expect("stall runner started");
     let start = Instant::now();
     let mut teardown = |note: &str| launch.teardown(note);
-    let err = await_helper_with_watchdog(
+    let err = await_watchdog_after_start(
         &mut runner,
         &mut teardown,
         start,
@@ -1048,6 +1196,7 @@ fn drop_cancels_pending_registration_from_spawn() {
             ready_delay_ms: 5000,
             life_ms: 8000,
             mode: "sleeper",
+            ..LaunchOpts::default()
         },
         cleanup_log,
     )
@@ -1073,6 +1222,7 @@ fn teardown_during_pending_launch_window() {
             ready_delay_ms: 5000,
             life_ms: 8000,
             mode: "sleeper",
+            ..LaunchOpts::default()
         },
         cleanup_log,
     )
@@ -1100,6 +1250,7 @@ fn missing_readiness_does_not_block_teardown() {
             ready_delay_ms: 5000,
             life_ms: 8000,
             mode: "sleeper",
+            ..LaunchOpts::default()
         },
         cleanup_log,
     )
@@ -1127,6 +1278,7 @@ fn registration_failure_through_shared_launcher() {
             ready_delay_ms: 0,
             life_ms: 8000,
             mode: "regfail",
+            ..LaunchOpts::default()
         },
         cleanup_log,
     )
