@@ -3,7 +3,9 @@
 use crate::folder::check_folder;
 use crate::markdown::tables;
 use crate::skill::check_skill;
-use crate::util::{MAX_LINES, NAMESPACES};
+use crate::util::{
+    env_without_git_prefix, run_command_timeout_60s, MAX_LINES, NAMESPACES,
+};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fs;
@@ -504,9 +506,9 @@ pub fn self_test(root: &Path) -> i32 {
             None,
         );
     }
-    for leftover in ["upstream", "upstream.toml", ".gitmodules"] {
+    for leftover in ["upstream", "upstream.toml"] {
         let case = format!("root-{leftover}");
-        let r = tmp.join(format!("leftover-{}", leftover.trim_matches('.')));
+        let r = tmp.join(format!("leftover-{leftover}"));
         fs::create_dir_all(r.join("skills")).unwrap();
         if leftover == "upstream" {
             fs::create_dir(r.join(leftover)).unwrap();
@@ -516,6 +518,112 @@ pub fn self_test(root: &Path) -> i32 {
         let result = check_folder(&r.join("skills"), Some(NAMESPACES), true, false, &r, root);
         let wanted = format!("{leftover}: the upstream machinery was removed in M0");
         expect(&case, result.0, result.1, Some(&wanted), None);
+    }
+    // .gitmodules: empty untracked placeholder may stay; anything else fails (shell parity).
+    {
+        let gitmodules_root = |case: &str, content: Option<&str>, folder: bool| -> PathBuf {
+            let r = tmp.join(format!("gitmodules-{case}"));
+            fs::create_dir_all(r.join("skills")).unwrap();
+            let gm = r.join(".gitmodules");
+            if folder {
+                fs::create_dir(&gm).unwrap();
+            } else if let Some(text) = content {
+                fs::write(&gm, text).unwrap();
+            }
+            r
+        };
+
+        let r = gitmodules_root("empty-untracked", Some(""), false);
+        let result = check_folder(&r.join("skills"), Some(NAMESPACES), true, false, &r, root);
+        expect(
+            "root-gitmodules-empty-untracked",
+            result.0,
+            result.1,
+            None,
+            None,
+        );
+
+        let r = gitmodules_root("non-empty-untracked", Some("[submodule \"upstream\"]\n"), false);
+        let result = check_folder(&r.join("skills"), Some(NAMESPACES), true, false, &r, root);
+        expect(
+            "root-gitmodules-non-empty-untracked",
+            result.0,
+            result.1,
+            Some(".gitmodules: not an empty placeholder"),
+            None,
+        );
+
+        let r = gitmodules_root("folder", None, true);
+        let result = check_folder(&r.join("skills"), Some(NAMESPACES), true, false, &r, root);
+        expect(
+            "root-gitmodules-folder",
+            result.0,
+            result.1,
+            Some(".gitmodules: not an empty placeholder"),
+            None,
+        );
+
+        let r = gitmodules_root("empty-tracked", Some(""), false);
+        // Ignore user Git config excludes that may hide .gitmodules; add forcibly.
+        // Fixture-only argv: init -q --template= | add -f -- .gitmodules (60s bound).
+        let mut git_env = env_without_git_prefix();
+        git_env.push(("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()));
+        git_env.push(("GIT_CONFIG_NOSYSTEM".into(), "1".into()));
+        let mut git_ok = true;
+        for argv in [
+            vec!["init", "-q", "--template="],
+            vec!["add", "-f", "--", ".gitmodules"],
+        ] {
+            let mut cmd = std::process::Command::new("git");
+            cmd.arg("-C").arg(&r).args(&argv);
+            cmd.env_clear();
+            for (k, v) in &git_env {
+                cmd.env(k, v);
+            }
+            match run_command_timeout_60s(cmd) {
+                Ok(out) if out.status.success() => {}
+                Ok(out) => {
+                    let err = String::from_utf8_lossy(&out.stderr);
+                    failures.borrow_mut().push(format!(
+                        "self-test root-gitmodules-empty-tracked: git {} exit {}: {}",
+                        argv[0],
+                        out.status.code().unwrap_or(-1),
+                        err.trim_end()
+                    ));
+                    git_ok = false;
+                    break;
+                }
+                Err(e) => {
+                    failures.borrow_mut().push(format!(
+                        "self-test root-gitmodules-empty-tracked: git {} exit -: {e}",
+                        argv[0]
+                    ));
+                    git_ok = false;
+                    break;
+                }
+            }
+        }
+        if git_ok {
+            let result = check_folder(&r.join("skills"), Some(NAMESPACES), true, false, &r, root);
+            expect(
+                "root-gitmodules-empty-tracked",
+                result.0,
+                result.1,
+                Some(".gitmodules: tracked by Git"),
+                None,
+            );
+        }
+
+        let r = gitmodules_root("broken-git", Some(""), false);
+        fs::write(r.join(".git"), "gitdir: missing\n").unwrap();
+        let result = check_folder(&r.join("skills"), Some(NAMESPACES), true, false, &r, root);
+        expect(
+            "root-gitmodules-git-probe-fails",
+            result.0,
+            result.1,
+            Some(".gitmodules: can't tell whether Git tracks it"),
+            None,
+        );
     }
     {
         let d = copy_case("default-namespaces");
