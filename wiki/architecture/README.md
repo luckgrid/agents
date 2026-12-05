@@ -13,3 +13,4 @@ Standing descriptions and clearly marked proposals for how this repository works
 - [P11 packaging and receipt contract](p11-packaging-contract.md): proposed minimum contract for one canonical resource copied into two skills (identity, layout, digest parity, receipt fields, fixtures); the consumer pair and acceptance are the owner's; not implementation, pin or install.
 - [Conduct and session migration](conduct-session-migration.md): proposed P4/P5a mapping from orchestration/workspace consumers to portable conduct and the session-view family; Herdr compatibility; Kitty/Herdr Core as future references only.
 - [Council phase two](council-phase-two.md): proposed P7 deliberation and bounded decisions after M5 grill acceptance; not part of the grill delivery.
+- [Writing System and portable writing capabilities](writing-system.md): proposed writing methods, profile composition, brand boundaries, and P8–P10 evidence gates; no workspace or runtime admission.
