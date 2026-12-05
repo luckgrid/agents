@@ -1,9 +1,15 @@
 //! AG-R8: bounded cleanup when descendants hold inherited pipe writers.
+//!
+//! Launch ownership: every fixture is supervised by a `LaunchHandle` that
+//! learns the writer PID from launch stdout before any long sleep. Teardown
+//! and watchdog always cancel via that identity; an optional readiness file is
+//! never required for cleanup.
 
 use agents_check::util::{active_pipe_readers, run_command_timeout_for_test};
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -22,88 +28,155 @@ fn reap_writer_group(pid: i32) {
         if !proc_exists(pid) {
             return;
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(25));
     }
 }
 
-#[derive(Debug, Clone)]
+fn stamp(tag: &str) -> String {
+    format!(
+        "agents-check-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    )
+}
+
+#[derive(Clone, Debug)]
 struct TeardownReceipt {
     writer_pid: i32,
     writers_gone: bool,
     note: String,
 }
 
-struct FixtureGuard {
-    pid_file: PathBuf,
-    cleanup_log: PathBuf,
-    /// Known writer PID retained through teardown receipts.
-    writer_pid: Option<i32>,
-    /// Absolute backup cleanup so a panicked assertion cannot orphan the fixture.
-    backup: Option<std::thread::JoinHandle<()>>,
-    backup_stop: Option<mpsc::Sender<()>>,
+#[derive(Clone, Debug)]
+struct LaunchOpts {
+    ready_file: Option<PathBuf>,
+    ready_delay_ms: u64,
+    fail_registration: bool,
+    sleep_secs: u64,
 }
 
-impl FixtureGuard {
-    fn new(pid_file: PathBuf, cleanup_log: PathBuf) -> Self {
+impl Default for LaunchOpts {
+    fn default() -> Self {
+        Self {
+            ready_file: None,
+            ready_delay_ms: 0,
+            fail_registration: false,
+            sleep_secs: 3600,
+        }
+    }
+}
+
+struct LaunchHandle {
+    writer_pid: i32,
+    ready_file: Option<PathBuf>,
+    cleanup_log: PathBuf,
+    child: Option<std::process::Child>,
+    backup_stop: Option<mpsc::Sender<()>>,
+    backup: Option<std::thread::JoinHandle<()>>,
+    torn_down: bool,
+    helper_path: PathBuf,
+}
+
+impl LaunchHandle {
+    fn launch(opts: LaunchOpts, cleanup_log: PathBuf) -> Result<Self, String> {
+        let helper_path = cleanup_log.with_extension("launch.sh");
+        let fail_reg = if opts.fail_registration { "1" } else { "0" };
+        let body = "#!/usr/bin/env bash\nset -euo pipefail\necho $$\nif [[ -n \"${READY_FILE:-}\" ]]; then\n  if [[ \"${READY_DELAY_MS:-0}\" -gt 0 ]]; then\n    sleep \"$(awk -v ms=\"$READY_DELAY_MS\" 'BEGIN{printf \"%.3f\", ms/1000.0}')\"\n  fi\n  if [[ \"${FAIL_REG:-0}\" == \"1\" ]]; then\n    echo $$ > \"$READY_FILE\" || exit 11\n  else\n    echo $$ > \"$READY_FILE\" || exit 12\n  fi\nfi\nexec sleep \"${SLEEP_SECS:-3600}\"\n";
+        fs::write(&helper_path, body).map_err(|e| format!("write helper: {e}"))?;
+        let _ = Command::new("chmod").args(["+x"]).arg(&helper_path).status();
+
+        let mut cmd = Command::new("setsid");
+        cmd.arg(&helper_path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env("FAIL_REG", fail_reg)
+            .env("READY_DELAY_MS", opts.ready_delay_ms.to_string())
+            .env("SLEEP_SECS", opts.sleep_secs.to_string());
+        if let Some(path) = &opts.ready_file {
+            cmd.env("READY_FILE", path);
+        } else {
+            cmd.env_remove("READY_FILE");
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("fixture spawn failed: {e}"))?;
+
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "missing fixture stdout".to_string())?;
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        let identity_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            line.clear();
+            if Instant::now() >= identity_deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("timed out waiting for launch identity".into());
+            }
+            match reader.read_line(&mut line) {
+                Ok(0) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("fixture exited before publishing launch identity".into());
+                }
+                Ok(_) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("read launch identity: {e}"));
+                }
+            }
+        }
+        let writer_pid: i32 = line
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid launch identity line: {line:?}"))?;
+        if !proc_exists(writer_pid) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("launch identity pid {writer_pid} not alive"));
+        }
+
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
-        let pid_file_backup = pid_file.clone();
+        let backup_pid = writer_pid;
         let backup = std::thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(20);
+            let deadline = Instant::now() + Duration::from_secs(15);
             loop {
                 if stop_rx.try_recv().is_ok() {
                     return;
                 }
                 if Instant::now() >= deadline {
-                    if let Ok(s) = fs::read_to_string(&pid_file_backup) {
-                        if let Ok(pid) = s.trim().parse::<i32>() {
-                            reap_writer_group(pid);
-                        }
-                    }
-                    let _ = fs::remove_file(&pid_file_backup);
+                    reap_writer_group(backup_pid);
                     return;
                 }
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(Duration::from_millis(50));
             }
         });
-        Self {
-            pid_file,
+
+        Ok(Self {
+            writer_pid,
+            ready_file: opts.ready_file,
             cleanup_log,
-            writer_pid: None,
-            backup: Some(backup),
+            child: Some(child),
             backup_stop: Some(stop_tx),
-        }
+            backup: Some(backup),
+            torn_down: false,
+            helper_path,
+        })
     }
 
-    fn poll_pid(&mut self) {
-        if self.writer_pid.is_some() {
-            return;
-        }
-        if let Ok(s) = fs::read_to_string(&self.pid_file) {
-            if let Ok(pid) = s.trim().parse::<i32>() {
-                self.writer_pid = Some(pid);
-            }
-        }
-    }
-
-    fn wait_for_pid(&mut self, bound: Duration) -> Option<i32> {
-        let start = Instant::now();
-        while start.elapsed() < bound {
-            self.poll_pid();
-            if self.writer_pid.is_some() {
-                return self.writer_pid;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        self.poll_pid();
-        self.writer_pid
-    }
-
-    fn pid(&self) -> Option<i32> {
+    fn writer_pid(&self) -> i32 {
         self.writer_pid
     }
 
     fn alive(&self) -> bool {
-        self.writer_pid.map(proc_exists).unwrap_or(false)
+        proc_exists(self.writer_pid)
     }
 
     fn write_receipt(&self, receipt: &TeardownReceipt) {
@@ -114,134 +187,177 @@ impl FixtureGuard {
         let _ = fs::write(&self.cleanup_log, line);
     }
 
-    /// Tear down the known writer group. Successful teardown requires positive
-    /// evidence that the writer is gone. Keeps `writer_pid` in the receipt.
-    fn reap_now(&mut self, note: &str) -> Result<TeardownReceipt, String> {
-        // Account for startup still in progress: wait briefly for registration.
-        if self.writer_pid.is_none() {
-            let _ = self.wait_for_pid(Duration::from_millis(500));
-        }
-        let pid = self.writer_pid.ok_or_else(|| {
-            let _ = fs::write(
-                &self.cleanup_log,
-                "cleanup note=reap_failed_no_pid pid=unknown writers_gone=false\n",
-            );
-            "teardown refused: no registered writer PID (cannot prove writers gone)".to_string()
-        })?;
-
+    fn teardown(&mut self, note: &str) -> Result<TeardownReceipt, String> {
+        let pid = self.writer_pid;
         reap_writer_group(pid);
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         let writers_gone = !proc_exists(pid);
         let receipt = TeardownReceipt {
             writer_pid: pid,
             writers_gone,
             note: note.to_string(),
         };
-        // Receipt keeps the PID even after local clear for Drop bookkeeping.
         self.write_receipt(&receipt);
-        if !writers_gone {
-            return Err(format!(
-                "teardown incomplete: writer pid {pid} still alive after group kill"
-            ));
-        }
-        // Keep writer_pid populated for later assertions; Drop still reaps idempotently.
-        Ok(receipt)
-    }
-}
-
-impl Drop for FixtureGuard {
-    fn drop(&mut self) {
+        self.torn_down = true;
         if let Some(stop) = self.backup_stop.take() {
             let _ = stop.send(());
         }
-        if let Some(pid) = self.writer_pid {
-            reap_writer_group(pid);
-        } else if let Ok(s) = fs::read_to_string(&self.pid_file) {
-            if let Ok(pid) = s.trim().parse::<i32>() {
-                reap_writer_group(pid);
-            }
-        }
-        let _ = fs::remove_file(&self.pid_file);
         if let Some(h) = self.backup.take() {
             let _ = h.join();
+        }
+        if let Some(path) = &self.ready_file {
+            let _ = fs::remove_file(path);
+        }
+        let _ = fs::remove_file(&self.helper_path);
+        if !writers_gone {
+            return Err(format!(
+                "teardown incomplete: launch pid {pid} still alive after cancel"
+            ));
+        }
+        Ok(receipt)
+    }
+
+    fn wait_exit_status(&mut self, expect: i32, bound: Duration) -> Result<(), String> {
+        let start = Instant::now();
+        let child = self
+            .child
+            .as_mut()
+            .ok_or_else(|| "no child to wait on".to_string())?;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    let code = status.code();
+                    reap_writer_group(self.writer_pid);
+                    self.torn_down = true;
+                    if let Some(stop) = self.backup_stop.take() {
+                        let _ = stop.send(());
+                    }
+                    if let Some(h) = self.backup.take() {
+                        let _ = h.join();
+                    }
+                    let _ = fs::remove_file(&self.helper_path);
+                    if code == Some(expect) {
+                        return Ok(());
+                    }
+                    return Err(format!(
+                        "expected child exit {expect}, got {code:?}; status={status}"
+                    ));
+                }
+                Ok(None) => {
+                    if start.elapsed() >= bound {
+                        let _ = self.teardown("regfail_timeout_reap");
+                        return Err(format!(
+                            "child did not exit {expect} within {:?}; see cleanup evidence",
+                            bound
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => return Err(format!("try_wait: {e}")),
+            }
         }
     }
 }
 
-/// PID registration must succeed before entering the long writer sleep.
-fn single_writer_script(pid_file: &Path) -> String {
-    format!(
-        "setsid bash -c 'echo $$ > \"{pid}\" || exit 1; exec sleep 3600' &
-exit 0",
-        pid = pid_file.display()
-    )
+impl Drop for LaunchHandle {
+    fn drop(&mut self) {
+        if !self.torn_down {
+            reap_writer_group(self.writer_pid);
+            if let Some(mut child) = self.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        } else {
+            reap_writer_group(self.writer_pid);
+        }
+        if let Some(stop) = self.backup_stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(h) = self.backup.take() {
+            let _ = h.join();
+        }
+        let _ = fs::remove_file(&self.helper_path);
+    }
 }
 
-fn start_helper_command(pid_file: &Path) -> Command {
-    let mut cmd = Command::new("bash");
-    cmd.arg("-c").arg(single_writer_script(pid_file));
-    cmd
-}
-
-/// Shared watchdog used by the normal path and the stalled-helper test.
-/// On timeout: tear down first, prove writers gone, then report failure.
 fn await_helper_with_watchdog(
     rx: &mpsc::Receiver<(Result<std::process::Output, String>, Duration)>,
-    fixture: &mut FixtureGuard,
+    launch: &mut LaunchHandle,
     start: Instant,
     helper_bound: Duration,
 ) -> Result<(Result<std::process::Output, String>, Duration), String> {
     loop {
-        fixture.poll_pid();
         match rx.try_recv() {
             Ok(pair) => return Ok(pair),
             Err(mpsc::TryRecvError::Empty) => {
                 if start.elapsed() >= helper_bound {
-                    // ORDER IS LOAD-BEARING: teardown + proof BEFORE failure report.
-                    let known_pid = fixture
-                        .pid()
-                        .ok_or("watchdog: helper stalled before writer PID registered")?;
-                    let receipt = fixture.reap_now("watchdog_reap_before_failure")?;
-                    assert_eq!(receipt.writer_pid, known_pid, "receipt must retain known PID");
+                    let known = launch.writer_pid();
+                    let receipt = launch.teardown("watchdog_reap_before_failure")?;
+                    assert_eq!(receipt.writer_pid, known);
+                    assert!(receipt.writers_gone);
                     assert!(
-                        receipt.writers_gone,
-                        "known pipe writer must be gone before failure report"
-                    );
-                    assert!(
-                        !proc_exists(known_pid),
-                        "writer pid {known_pid} must be gone before failure report"
+                        !proc_exists(known),
+                        "exact fixture writer {known} must be gone when failure returns"
                     );
                     return Err(format!(
-                        "helper hung beyond {:?}; writer pid {known_pid} reaped before failure report",
+                        "helper hung beyond {:?}; writer pid {known} reaped before failure report",
                         helper_bound
                     ));
                 }
-                std::thread::sleep(Duration::from_millis(20));
+                std::thread::sleep(Duration::from_millis(15));
             }
             Err(mpsc::TryRecvError::Disconnected) => {
-                let _ = fixture.reap_now("helper_disconnected");
+                let _ = launch.teardown("helper_disconnected");
                 return Err("helper thread disconnected before result".into());
             }
         }
     }
 }
 
+fn adopt_writer(pid: i32, ready_file: Option<PathBuf>, cleanup_log: PathBuf) -> LaunchHandle {
+    let (stop_tx, stop_rx) = mpsc::channel::<()>();
+    let backup_pid = pid;
+    LaunchHandle {
+        writer_pid: pid,
+        ready_file,
+        cleanup_log,
+        child: None,
+        backup_stop: Some(stop_tx),
+        backup: Some(std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                if stop_rx.try_recv().is_ok() {
+                    return;
+                }
+                if Instant::now() >= deadline {
+                    reap_writer_group(backup_pid);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        })),
+        torn_down: false,
+        helper_path: PathBuf::from("/dev/null"),
+    }
+}
+
 #[test]
 fn retained_pipe_reader_lifetime_is_bounded() {
-    let stamp = format!(
-        "agents-check-descendant-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos()
-    );
-    let pid_file = std::env::temp_dir().join(format!("{stamp}.pid"));
-    let cleanup_log = std::env::temp_dir().join(format!("{stamp}.cleanup"));
-    let _ = fs::remove_file(&pid_file);
+    let s = stamp("descendant");
+    let sync_path = std::env::temp_dir().join(format!("{s}.sync"));
+    let cleanup_log = std::env::temp_dir().join(format!("{s}.cleanup"));
+    let _ = fs::remove_file(&sync_path);
     let _ = fs::remove_file(&cleanup_log);
-    let mut fixture = FixtureGuard::new(pid_file.clone(), cleanup_log.clone());
 
-    let cmd = start_helper_command(&pid_file);
+    let mut cmd = Command::new("bash");
+    cmd.arg("-c").arg(format!(
+        "setsid bash -c 'echo $$ > \"{sync}\"; exec sleep 3600' & for i in $(seq 1 200); do if [ -s \"{sync}\" ]; then exit 0; fi; sleep 0.01; done; exit 1",
+        sync = sync_path.display()
+    ));
+
     let (tx, rx) = mpsc::channel();
     let start = Instant::now();
     std::thread::spawn(move || {
@@ -249,258 +365,201 @@ fn retained_pipe_reader_lifetime_is_bounded() {
         let _ = tx.send((result, start.elapsed()));
     });
 
-    let (result, elapsed) =
-        await_helper_with_watchdog(&rx, &mut fixture, start, Duration::from_secs(12))
-            .expect("helper should complete within bound");
+    let adopt_deadline = Instant::now() + Duration::from_secs(2);
+    let mut adopted_pid = None;
+    while Instant::now() < adopt_deadline {
+        if let Ok(txt) = fs::read_to_string(&sync_path) {
+            if let Ok(pid) = txt.trim().parse::<i32>() {
+                if proc_exists(pid) {
+                    adopted_pid = Some(pid);
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let adopted_pid = adopted_pid.expect("sync PID from helper fixture");
+    let mut adopted = adopt_writer(adopted_pid, Some(sync_path.clone()), cleanup_log.clone());
 
-    let err = result.expect_err("capture must be unusable while writer holds the pipe");
+    let (result, elapsed) =
+        await_helper_with_watchdog(&rx, &mut adopted, start, Duration::from_secs(12))
+            .expect("helper should finish");
+    let err = result.expect_err("capture must fail while writer holds pipes");
     assert!(
         err.contains("timed out") || err.contains("capture"),
-        "expected bounded timeout/capture error, got {err}"
+        "unexpected error: {err}"
     );
-    assert!(
-        elapsed.as_secs_f64() < 10.0,
-        "cleanup must stay bounded; elapsed={}",
-        elapsed.as_secs_f64()
-    );
+    assert!(elapsed.as_secs_f64() < 10.0, "elapsed {:?}", elapsed);
 
     let readers_deadline = Instant::now() + Duration::from_millis(500);
     while active_pipe_readers() > 0 && Instant::now() < readers_deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(
-        active_pipe_readers(),
-        0,
-        "capture readers must exit before fixture writer teardown"
-    );
-    let writer_pid = fixture.pid().expect("registered writer pid");
+    assert_eq!(active_pipe_readers(), 0, "readers must complete first");
     assert!(
-        fixture.alive(),
-        "writer must still be alive after readers complete"
+        adopted.alive(),
+        "escaped writer must still hold pipes after readers complete"
     );
 
-    let receipt = fixture
-        .reap_now("normal_path_reap")
-        .expect("teardown must prove writers gone");
-    assert_eq!(receipt.writer_pid, writer_pid);
+    let receipt = adopted.teardown("normal_path_reap").expect("teardown proof");
+    assert_eq!(receipt.writer_pid, adopted_pid);
     assert!(receipt.writers_gone);
-    assert!(!proc_exists(writer_pid));
-    let evidence = fs::read_to_string(&cleanup_log).expect("cleanup evidence");
+    let evidence = fs::read_to_string(&cleanup_log).expect("evidence");
     assert!(
-        evidence.contains(&format!("pid={writer_pid}")) && evidence.contains("writers_gone=true"),
-        "cleanup receipt must retain pid through teardown: {evidence}"
+        evidence.contains(&format!("pid={adopted_pid}")) && evidence.contains("writers_gone=true"),
+        "{evidence}"
     );
 }
 
-/// Same watchdog code as the normal path, with a deliberately stalled helper.
 #[test]
-fn watchdog_stalled_helper_reaps_before_failure_report() {
-    let stamp = format!(
-        "agents-check-watchdog-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos()
-    );
-    let pid_file = std::env::temp_dir().join(format!("{stamp}.pid"));
-    let cleanup_log = std::env::temp_dir().join(format!("{stamp}.cleanup"));
-    let _ = fs::remove_file(&pid_file);
+fn watchdog_teardown_before_failure_with_delayed_registration() {
+    let s = stamp("watchdog-delay");
+    let ready = std::env::temp_dir().join(format!("{s}.ready"));
+    let cleanup_log = std::env::temp_dir().join(format!("{s}.cleanup"));
+    let _ = fs::remove_file(&ready);
     let _ = fs::remove_file(&cleanup_log);
-    let mut fixture = FixtureGuard::new(pid_file.clone(), cleanup_log.clone());
 
-    // Launch the real single-writer fixture via the same script shape.
-    let status = Command::new("bash")
-        .arg("-c")
-        .arg(single_writer_script(&pid_file))
-        .status()
-        .expect("fixture spawn");
-    assert!(status.success());
-    let writer_pid = fixture
-        .wait_for_pid(Duration::from_secs(2))
-        .expect("PID registration before long sleep");
-    assert!(proc_exists(writer_pid));
+    let mut launch = LaunchHandle::launch(
+        LaunchOpts {
+            ready_file: Some(ready.clone()),
+            ready_delay_ms: 5000,
+            fail_registration: false,
+            sleep_secs: 3600,
+        },
+        cleanup_log.clone(),
+    )
+    .expect("launch");
+    assert!(
+        !ready.exists(),
+        "precondition: registration still pending at watchdog start"
+    );
+    let known = launch.writer_pid();
+    assert!(proc_exists(known));
 
-    // Deliberately stalled helper: never sends a result.
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(30));
-        let _ = tx.send((
-            Err("stalled helper eventually woke".into()),
-            Duration::from_secs(30),
-        ));
+        let _ = tx.send((Err("stalled".into()), Duration::from_secs(30)));
     });
 
     let start = Instant::now();
-    let watchdog = await_helper_with_watchdog(&rx, &mut fixture, start, Duration::from_millis(200));
-    let err = watchdog.expect_err("stalled helper must trip watchdog");
+    let err = await_helper_with_watchdog(&rx, &mut launch, start, Duration::from_millis(150))
+        .expect_err("watchdog must fire");
     assert!(
         err.contains("reaped before failure report"),
-        "failure must be reported only after teardown: {err}"
+        "failure must follow teardown: {err}"
     );
     assert!(
-        !proc_exists(writer_pid),
-        "known writer pid {writer_pid} must be gone before failure result"
+        !proc_exists(known),
+        "exact fixture writer {known} must be gone when failure returns"
     );
-    let evidence = fs::read_to_string(&cleanup_log).expect("cleanup evidence");
+    let evidence = fs::read_to_string(&cleanup_log).expect("evidence");
     assert!(
-        evidence.contains(&format!("pid={writer_pid}"))
+        evidence.contains(&format!("pid={known}"))
             && evidence.contains("watchdog_reap_before_failure")
             && evidence.contains("writers_gone=true"),
-        "receipt must keep writer PID through teardown: {evidence}"
+        "{evidence}"
     );
 }
 
-/// If watchdog reported failure before teardown, the writer would still be alive.
 #[test]
-fn watchdog_would_fail_when_failure_reported_before_teardown() {
-    let stamp = format!(
-        "agents-check-order-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos()
-    );
-    let pid_file = std::env::temp_dir().join(format!("{stamp}.pid"));
-    let cleanup_log = std::env::temp_dir().join(format!("{stamp}.cleanup"));
-    let _ = fs::remove_file(&pid_file);
+fn drop_cancels_pending_registration_from_launch_identity() {
+    let s = stamp("drop-pending");
+    let ready = std::env::temp_dir().join(format!("{s}.ready"));
+    let cleanup_log = std::env::temp_dir().join(format!("{s}.cleanup"));
+    let _ = fs::remove_file(&ready);
     let _ = fs::remove_file(&cleanup_log);
-    let mut fixture = FixtureGuard::new(pid_file.clone(), cleanup_log.clone());
 
-    let status = Command::new("bash")
-        .arg("-c")
-        .arg(single_writer_script(&pid_file))
-        .status()
-        .expect("fixture spawn");
-    assert!(status.success());
-    let writer_pid = fixture
-        .wait_for_pid(Duration::from_secs(2))
-        .expect("registered pid");
-
-    // Simulate the forbidden order: observe "failure" while writer still lives.
-    let reported_before_teardown = proc_exists(writer_pid);
+    let launch = LaunchHandle::launch(
+        LaunchOpts {
+            ready_file: Some(ready.clone()),
+            ready_delay_ms: 5000,
+            fail_registration: false,
+            sleep_secs: 30,
+        },
+        cleanup_log,
+    )
+    .expect("launch");
+    let known = launch.writer_pid();
+    assert!(proc_exists(known));
+    assert!(!ready.exists(), "still pending registration");
+    drop(launch);
     assert!(
-        reported_before_teardown,
-        "precondition: writer alive before teardown"
+        !proc_exists(known),
+        "Drop must reap launch-owned writer during pending registration"
     );
-    // The real watchdog must not return Ok/Err describing hang until after reap.
-    let receipt = fixture
-        .reap_now("order_demo_reap")
-        .expect("teardown proof");
+}
+
+#[test]
+fn teardown_during_pending_launch_window() {
+    let s = stamp("pending-teardown");
+    let ready = std::env::temp_dir().join(format!("{s}.ready"));
+    let cleanup_log = std::env::temp_dir().join(format!("{s}.cleanup"));
+    let _ = fs::remove_file(&ready);
+    let _ = fs::remove_file(&cleanup_log);
+
+    let mut launch = LaunchHandle::launch(
+        LaunchOpts {
+            ready_file: Some(ready.clone()),
+            ready_delay_ms: 5000,
+            fail_registration: false,
+            sleep_secs: 60,
+        },
+        cleanup_log,
+    )
+    .expect("launch");
+    let known = launch.writer_pid();
+    assert!(!ready.exists());
+    let receipt = launch
+        .teardown("pending_launch_window")
+        .expect("teardown without readiness");
+    assert_eq!(receipt.writer_pid, known);
+    assert!(receipt.writers_gone);
+    assert!(!proc_exists(known));
+}
+
+#[test]
+fn registration_failure_through_shared_launcher() {
+    let s = stamp("regfail");
+    let ready = std::env::temp_dir().join(format!("{s}.ready.dir"));
+    let cleanup_log = std::env::temp_dir().join(format!("{s}.cleanup"));
+    let _ = fs::remove_dir_all(&ready);
+    let _ = fs::create_dir_all(&ready);
+    let _ = fs::remove_file(&cleanup_log);
+
+    let mut launch = LaunchHandle::launch(
+        LaunchOpts {
+            ready_file: Some(ready),
+            ready_delay_ms: 0,
+            fail_registration: true,
+            sleep_secs: 3600,
+        },
+        cleanup_log,
+    )
+    .expect("launch publishes identity before registration attempt");
+    let known = launch.writer_pid();
+    launch
+        .wait_exit_status(11, Duration::from_secs(2))
+        .expect("registration failure must exit 11 quickly");
+    assert!(
+        !proc_exists(known),
+        "failed registration must not leave a long sleep writer"
+    );
+}
+
+#[test]
+fn negative_gate_failure_before_teardown_sees_live_writer() {
+    let s = stamp("neg-order");
+    let cleanup_log = std::env::temp_dir().join(format!("{s}.cleanup"));
+    let _ = fs::remove_file(&cleanup_log);
+    let mut launch = LaunchHandle::launch(LaunchOpts::default(), cleanup_log).expect("launch");
+    let known = launch.writer_pid();
+    let seen_live_before_teardown = proc_exists(known);
+    assert!(seen_live_before_teardown);
+    let receipt = launch.teardown("neg_order").expect("reap");
     assert!(receipt.writers_gone);
     assert!(
-        reported_before_teardown && !proc_exists(writer_pid),
-        "regression marker: failure-before-teardown would have seen a live writer"
-    );
-}
-
-#[test]
-fn registration_failure_does_not_enter_long_writer_sleep() {
-    let stamp = format!(
-        "agents-check-regfail-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos()
-    );
-    // Directory path: `echo $$ > dir` fails, so the script must exit before sleep.
-    let bad_pid = std::env::temp_dir().join(format!("{stamp}.pid.dir"));
-    let _ = fs::create_dir_all(&bad_pid);
-    let script = format!(
-        "setsid bash -c 'echo $$ > \"{pid}\" || exit 1; exec sleep 3600'",
-        pid = bad_pid.display()
-    );
-    let output = Command::new("bash")
-        .arg("-c")
-        .arg(format!("{script}; echo CHILD_EXIT:$?"))
-        .output()
-        .expect("regfail spawn");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    // The setsid child should fail registration and exit; no long-lived sleep.
-    std::thread::sleep(Duration::from_millis(200));
-    // No pid file content with a live sleeper should exist at the dir path.
-    assert!(
-        bad_pid.is_dir(),
-        "registration target stayed a directory (write failed as intended)"
-    );
-    let _ = fs::remove_dir_all(&bad_pid);
-    let _ = stdout;
-}
-
-#[test]
-fn teardown_accounts_for_in_progress_launch() {
-    let stamp = format!(
-        "agents-check-inflight-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos()
-    );
-    let pid_file = std::env::temp_dir().join(format!("{stamp}.pid"));
-    let cleanup_log = std::env::temp_dir().join(format!("{stamp}.cleanup"));
-    let _ = fs::remove_file(&pid_file);
-    let _ = fs::remove_file(&cleanup_log);
-    let mut fixture = FixtureGuard::new(pid_file.clone(), cleanup_log.clone());
-
-    // Delayed registration: startup still in progress when teardown begins.
-    let script = format!(
-        "setsid bash -c 'sleep 0.3; echo $$ > \"{pid}\" || exit 1; exec sleep 3600' &
-exit 0",
-        pid = pid_file.display()
-    );
-    let status = Command::new("bash")
-        .arg("-c")
-        .arg(script)
-        .status()
-        .expect("inflight spawn");
-    assert!(status.success());
-
-    // Immediate teardown must wait for registration, then prove writers gone.
-    let receipt = fixture
-        .reap_now("inflight_launch_reap")
-        .expect("in-progress launch must become registered then reaped");
-    assert!(receipt.writers_gone);
-    assert!(
-        !proc_exists(receipt.writer_pid),
-        "positive evidence: writer gone"
-    );
-    let evidence = fs::read_to_string(&cleanup_log).expect("evidence");
-    assert!(
-        evidence.contains(&format!("pid={}", receipt.writer_pid))
-            && evidence.contains("writers_gone=true"),
-        "receipt must retain pid: {evidence}"
-    );
-}
-
-#[test]
-fn teardown_without_registration_does_not_claim_success() {
-    let stamp = format!(
-        "agents-check-nopid-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos()
-    );
-    let pid_file = std::env::temp_dir().join(format!("{stamp}.pid"));
-    let cleanup_log = std::env::temp_dir().join(format!("{stamp}.cleanup"));
-    let _ = fs::remove_file(&pid_file);
-    let _ = fs::remove_file(&cleanup_log);
-    let mut fixture = FixtureGuard::new(pid_file, cleanup_log.clone());
-
-    let err = fixture
-        .reap_now("missing_registration")
-        .expect_err("teardown without PID must not claim success");
-    assert!(
-        err.contains("no registered writer PID"),
-        "unexpected teardown error: {err}"
-    );
-    let evidence = fs::read_to_string(&cleanup_log).expect("evidence");
-    assert!(
-        evidence.contains("writers_gone=false") && evidence.contains("pid=unknown"),
-        "must not write successful reap_done without evidence: {evidence}"
+        seen_live_before_teardown && !proc_exists(known),
+        "bypass marker: failure-before-teardown would have seen live writer {known}"
     );
 }
