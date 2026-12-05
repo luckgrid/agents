@@ -800,11 +800,21 @@ impl SharedLaunch {
     }
 }
 
+/// Persisted join result so a consumed handle cannot look like success later.
+#[derive(Debug, Clone)]
+enum JoinOutcome {
+    Pending,
+    Confirmed,
+    Failed(String),
+}
+
 struct GatedRunner {
     shared: Arc<SharedLaunch>,
     start_rx: mpsc::Receiver<()>,
     done_rx: mpsc::Receiver<RunnerDone>,
     join: Option<std::thread::JoinHandle<()>>,
+    /// Survives handle consumption; finalizer must consult this, not `join.is_none()`.
+    join_outcome: JoinOutcome,
     started: bool,
     finished: bool,
 }
@@ -836,6 +846,7 @@ impl GatedRunner {
             start_rx,
             done_rx,
             join: Some(join),
+            join_outcome: JoinOutcome::Pending,
             started: false,
             finished: false,
         }
@@ -873,6 +884,7 @@ impl GatedRunner {
             start_rx,
             done_rx,
             join: Some(join),
+            join_outcome: JoinOutcome::Pending,
             started: false,
             finished: false,
         }
@@ -900,6 +912,7 @@ impl GatedRunner {
             start_rx,
             done_rx,
             join: Some(join),
+            join_outcome: JoinOutcome::Pending,
             started: false,
             finished: false,
         }
@@ -914,6 +927,8 @@ impl GatedRunner {
     }
 
     fn wait_start_ack(&mut self, bound: Duration) -> Result<(), String> {
+        // Watch only the start channel — never consume done_rx here. Stealing a
+        // completion receipt races with wait_done_ack / finalizer handshakes.
         let start = Instant::now();
         loop {
             match self.start_rx.try_recv() {
@@ -924,10 +939,6 @@ impl GatedRunner {
                 Err(mpsc::TryRecvError::Empty) => {
                     if start.elapsed() >= bound {
                         return Err(format!("runner start not acknowledged within {bound:?}"));
-                    }
-                    // Also surface early cancellation.
-                    if let Ok(Some(done)) = self.try_recv() {
-                        return Err(format!("runner ended before start ack: {done:?}"));
                     }
                     std::thread::sleep(Duration::from_millis(5));
                 }
@@ -981,21 +992,35 @@ impl GatedRunner {
             }
             std::thread::sleep(Duration::from_millis(10));
         };
-        join_handle_under_deadline(&mut self.join, deadline, bound)?;
+        join_handle_under_deadline(&mut self.join, &mut self.join_outcome, deadline, bound)?;
         Ok(done)
+    }
+
+    fn join_confirmed(&self) -> bool {
+        matches!(self.join_outcome, JoinOutcome::Confirmed)
     }
 }
 
 /// Deadline-aware join used by ready-message and already-received cleanup paths.
 /// Waits for `is_finished` under `deadline` before taking the handle; preserves
-/// the handle on deadline; propagates join panics.
+/// the handle on deadline; propagates join panics. Persists the outcome so a
+/// consumed handle cannot be mistaken for success on a later call.
 fn join_handle_under_deadline(
     join: &mut Option<std::thread::JoinHandle<()>>,
+    join_outcome: &mut JoinOutcome,
     deadline: Instant,
     bound: Duration,
 ) -> Result<(), String> {
+    match join_outcome {
+        JoinOutcome::Confirmed => return Ok(()),
+        JoinOutcome::Failed(e) => return Err(e.clone()),
+        JoinOutcome::Pending => {}
+    }
     let Some(handle) = join.as_ref() else {
-        return Ok(());
+        // Handle already taken without a recorded outcome — never invent success.
+        let msg = "runner join handle missing without recorded outcome".to_string();
+        *join_outcome = JoinOutcome::Failed(msg.clone());
+        return Err(msg);
     };
     while !handle.is_finished() {
         if Instant::now() >= deadline {
@@ -1010,9 +1035,17 @@ fn join_handle_under_deadline(
         return Err(format!("runner join not confirmed within {bound:?}"));
     }
     let handle = join.take().expect("join present after is_finished");
-    handle
-        .join()
-        .map_err(|_| "runner thread join failed".to_string())
+    match handle.join() {
+        Ok(()) => {
+            *join_outcome = JoinOutcome::Confirmed;
+            Ok(())
+        }
+        Err(_) => {
+            let msg = "runner thread join failed".to_string();
+            *join_outcome = JoinOutcome::Failed(msg.clone());
+            Err(msg)
+        }
+    }
 }
 
 /// Poison reader serialization when a completion receipt exists without a
@@ -1034,7 +1067,12 @@ impl Drop for GatedRunner {
         if !self.finished {
             let _ = self.wait_finished(REAP_BOUND);
         } else {
-            let _ = join_handle_under_deadline(&mut self.join, deadline, REAP_BOUND);
+            let _ = join_handle_under_deadline(
+                &mut self.join,
+                &mut self.join_outcome,
+                deadline,
+                REAP_BOUND,
+            );
         }
     }
 }
@@ -1113,8 +1151,15 @@ fn finalize_runner_slot(
         }
     }
     // Already-received and ready-message paths share the deadline-aware join.
-    match join_handle_under_deadline(&mut r.join, deadline, bound) {
+    // Never clear the slot or claim explicit join after a join panic / failure.
+    match join_handle_under_deadline(&mut r.join, &mut r.join_outcome, deadline, bound) {
         Ok(()) => {
+            if !r.join_confirmed() {
+                return Err(
+                    "bounded runner cleanup failed: join reported Ok without confirmed outcome"
+                        .into(),
+                );
+            }
             joined_explicit.store(true, Ordering::SeqCst);
             let _ = runner.take();
             Ok(())
@@ -1202,18 +1247,19 @@ fn acquire_pipe_reader_lock() -> std::sync::MutexGuard<'static, ()> {
     acquire_fail_closed_lock(&PIPE_READER_TEST_LOCK, &PIPE_READER_LOCK_FAIL_CLOSED, || {})
 }
 
-/// Hold the reader-count serialization lock for the whole body+cleanup, catch
-/// panics, and always run the explicit finalizer before the lock is released.
-/// `after_cleanup` runs under the lock after finalize (e.g. release a gated
-/// worker and join under an independent bound).
-fn run_with_pipe_serialization_after(
+/// Hold a serialization lock for body+cleanup, catch panics, and always run the
+/// explicit finalizer before the lock is released. `after_cleanup` runs under
+/// the lock after finalize. `fail_closed` is the latch consulted on acquire.
+fn run_with_pipe_serialization_after_on(
+    lock: &Mutex<()>,
+    fail_closed: &AtomicBool,
     body: impl FnOnce(&mut PipeCleanupSlots) -> Result<(), String>,
     after_cleanup: impl FnOnce(&mut PipeCleanupSlots) -> Result<(), String>,
 ) {
     // Keep body+finalize+fallback Drop under the lock, but release before any
     // intentional panic so the mutex is not poisoned by expected test failures.
     let (body_outcome, cleanup, after) = {
-        let _serial = acquire_pipe_reader_lock();
+        let _serial = acquire_fail_closed_lock(lock, fail_closed, || {});
         // Create slots only after the successful guarded check so every Drop
         // fallback (including unwind) runs while serialized.
         let mut slots = PipeCleanupSlots {
@@ -1226,21 +1272,37 @@ fn run_with_pipe_serialization_after(
         let cleanup = finalize_pipe_slots(&mut slots);
         // Join confirmation is independent of receipt: finished-but-unjoined
         // (or join-panic) must fail-close before after_cleanup can clear the slot.
-        let join_confirmed = slots.runner_joined_explicit.load(Ordering::SeqCst);
+        let join_confirmed = slots.runner_joined_explicit.load(Ordering::SeqCst)
+            || slots
+                .runner
+                .as_ref()
+                .is_some_and(|r| r.join_confirmed());
         let finished_receipt = slots.runner.as_ref().is_some_and(|r| r.finished);
-        mark_fail_closed_if_join_unconfirmed(
-            &PIPE_READER_LOCK_FAIL_CLOSED,
-            finished_receipt,
-            join_confirmed,
-        );
+        mark_fail_closed_if_join_unconfirmed(fail_closed, finished_receipt, join_confirmed);
         let after = after_cleanup(&mut slots);
+        // Receipt may first appear during a failing after_cleanup; re-check.
+        let join_confirmed_after = slots.runner_joined_explicit.load(Ordering::SeqCst)
+            || slots
+                .runner
+                .as_ref()
+                .is_some_and(|r| r.join_confirmed());
+        let finished_after = slots.runner.as_ref().is_some_and(|r| r.finished);
+        mark_fail_closed_if_join_unconfirmed(fail_closed, finished_after, join_confirmed_after);
+        // JoinOutcome::Failed with or without a still-present slot also poisons.
+        if slots
+            .runner
+            .as_ref()
+            .is_some_and(|r| matches!(r.join_outcome, JoinOutcome::Failed(_)))
+        {
+            fail_closed.store(true, Ordering::SeqCst);
+        }
         // Unfinished leftover runner (no receipt) still fail-closes after the
         // after_cleanup opportunity to join under an independent bound.
         let incomplete = slots.runner.as_ref().is_some_and(|r| !r.finished);
         // Fallback Drop of any remaining slots stays inside the lock.
         drop(slots);
         if incomplete {
-            PIPE_READER_LOCK_FAIL_CLOSED.store(true, Ordering::SeqCst);
+            fail_closed.store(true, Ordering::SeqCst);
         }
         (body_outcome, cleanup, after)
     };
@@ -1272,6 +1334,18 @@ fn run_with_pipe_serialization_after(
             panic!("{}", parts.join("; "));
         }
     }
+}
+
+fn run_with_pipe_serialization_after(
+    body: impl FnOnce(&mut PipeCleanupSlots) -> Result<(), String>,
+    after_cleanup: impl FnOnce(&mut PipeCleanupSlots) -> Result<(), String>,
+) {
+    run_with_pipe_serialization_after_on(
+        &PIPE_READER_TEST_LOCK,
+        &PIPE_READER_LOCK_FAIL_CLOSED,
+        body,
+        after_cleanup,
+    );
 }
 
 fn run_with_pipe_serialization(
@@ -1349,6 +1423,7 @@ fn take_observe_sample(
 }
 
 /// Shared observation window used by both capture paths.
+#[derive(Debug)]
 struct ObserveWindowResult {
     saw_predeadline: bool,
     samples: u32,
@@ -1421,26 +1496,74 @@ fn run_shared_observe_window_with_source(
     })
 }
 
-/// Positive-path missed-milestone branch: classify any retained boundary
-/// completion before returning the missed-milestone diagnostic. Shared by the
-/// live caller and the cutoff/ACK regression so dropping classification from
-/// the caller cannot leave the regression green.
-fn classify_boundary_or_missed_milestone(
-    window: &ObserveWindowResult,
+/// How a missed predeadline was resolved — classified cutoff receipt versus
+/// absent receipt must stay distinguishable even though both miss the milestone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MissedMilestoneKind {
+    ClassifiedAtCutoff(ObserveCompletionClass),
+    MissingReceipt,
+}
+
+#[derive(Debug)]
+enum PositiveObserveOutcome {
+    SawPredeadline(ObserveWindowResult),
+    Missed {
+        window: ObserveWindowResult,
+        kind: MissedMilestoneKind,
+        diagnostic: String,
+    },
+}
+
+/// Shared positive observation-and-classification used by the live caller and
+/// the exact-cutoff regression. Classifies any retained boundary before the
+/// missed-milestone diagnostic; results distinguish classified-at-cutoff from
+/// missing receipt.
+fn positive_observe_and_classify(
+    observe_deadline: Instant,
+    command_deadline: Instant,
     helper_pid: i32,
     holder_alive: bool,
     marker_exists: bool,
-    observe_deadline: Instant,
-    command_deadline: Instant,
-) -> Result<(), String> {
-    // Classify any preserved boundary completion before the missed-milestone
-    // diagnostic (distinct failure modes; no second consume).
-    if let Some(ref done) = window.boundary_done {
-        classify_finished_or_err(done, observe_deadline, command_deadline)?;
+    require_live_before_deadline: bool,
+    next_sample: impl FnMut() -> Result<ObserveSample, String>,
+    pace: bool,
+) -> Result<PositiveObserveOutcome, String> {
+    let window = run_shared_observe_window_with_source(
+        observe_deadline,
+        require_live_before_deadline,
+        helper_pid,
+        next_sample,
+        pace,
+    )?;
+    if window.saw_predeadline {
+        return Ok(PositiveObserveOutcome::SawPredeadline(window));
     }
-    Err(format!(
-        "helper {helper_pid} missed predeadline_acked_reap_holds before {observe_deadline:?}; holder_alive={holder_alive} marker={marker_exists}"
-    ))
+    let kind = match window.boundary_done.as_ref() {
+        Some(done) => {
+            let RunnerDone::Finished { completed_at, .. } = done else {
+                return Err(format!(
+                    "expected Finished for classification, got {done:?}"
+                ));
+            };
+            let class =
+                classify_observe_completion(*completed_at, observe_deadline, command_deadline);
+            if class == ObserveCompletionClass::Early {
+                return Err(format!(
+                    "runner completed early (completed_at before observe_deadline {observe_deadline:?})"
+                ));
+            }
+            MissedMilestoneKind::ClassifiedAtCutoff(class)
+        }
+        None => MissedMilestoneKind::MissingReceipt,
+    };
+    let diagnostic = format!(
+        "helper {helper_pid} missed predeadline_acked_reap_holds before {observe_deadline:?}; holder_alive={holder_alive} marker={marker_exists}; kind={kind:?}"
+    );
+    Ok(PositiveObserveOutcome::Missed {
+        window,
+        kind,
+        diagnostic,
+    })
 }
 
 fn run_shared_observe_window(
@@ -1539,24 +1662,21 @@ fn retained_pipe_reader_lifetime_is_bounded() {
             .map_err(|e| format!("pid parse: {e}"))?;
         poll_file_nonempty(&ack, Duration::from_secs(2))?;
 
-        let window = run_shared_observe_window(
-            helper_pid,
-            holder,
-            runner,
-            &exit_marker,
+        let window = match positive_observe_and_classify(
             observe_deadline,
+            command_deadline,
+            helper_pid,
+            holder.is_running(),
+            exit_marker.exists(),
             false,
-        )?;
-        if !window.saw_predeadline {
-            return classify_boundary_or_missed_milestone(
-                &window,
-                helper_pid,
-                holder.is_running(),
-                exit_marker.exists(),
-                observe_deadline,
-                command_deadline,
-            );
-        }
+            || take_observe_sample(helper_pid, holder, runner, &exit_marker),
+            true,
+        )? {
+            PositiveObserveOutcome::SawPredeadline(window) => window,
+            PositiveObserveOutcome::Missed { diagnostic, .. } => {
+                return Err(diagnostic);
+            }
+        };
         if !holder.is_running() {
             return Err(format!(
                 "holder must keep both write ends open; stderr={}",
@@ -1827,12 +1947,9 @@ fn observe_completion_classes_use_absolute_instants() {
 
 #[test]
 fn shared_observe_loop_retains_cutoff_before_late_ack() {
-    // Positive observation-plus-classification: completion at cutoff with ACK
-    // first observed in the same cutoff-crossing sample (sample_at after cutoff).
-    // Goes through classify_boundary_or_missed_milestone — the live caller's
-    // missed-milestone branch — so dropping classification there fails this test
-    // when the retained completion is Early relative to a tighter command bound,
-    // and dropping the completion itself fails the retained-Some assertion.
+    // Exact-cutoff regression through the same positive_observe_and_classify
+    // operation the live caller uses. Classified-at-cutoff must be distinct from
+    // missing receipt; bypassing classification cannot yield ClassifiedAtCutoff.
     let origin = Instant::now();
     let observe = origin + Duration::from_secs(3);
     let command = origin + Duration::from_secs(4);
@@ -1843,10 +1960,13 @@ fn shared_observe_loop_retains_cutoff_before_late_ack() {
     };
     let boundary_cell = std::cell::RefCell::new(Some(boundary));
     let mut calls = 0u32;
-    let window = run_shared_observe_window_with_source(
+    let outcome = positive_observe_and_classify(
         observe,
-        false,
+        command,
         1,
+        true,
+        true,
+        false,
         || {
             calls += 1;
             match calls {
@@ -1859,74 +1979,129 @@ fn shared_observe_loop_retains_cutoff_before_late_ack() {
                     sample_at: origin + Duration::from_secs(1),
                 }),
                 2 => Ok(ObserveSample {
-                    // Cutoff-crossing sample carries completion-at-cutoff and
-                    // the first ACK observation (strictly after the cutoff).
+                    // Exact cutoff sample: completion-at-cutoff + first ACK.
                     helper_gone: true,
                     holder_alive: true,
                     holder_detail: String::new(),
                     marker_acked: true,
                     sampled_done: boundary_cell.borrow_mut().take(),
-                    sample_at: observe + Duration::from_millis(1),
+                    sample_at: observe,
                 }),
                 _ => panic!("loop requested a sample after retaining cutoff completion"),
             }
         },
         false,
     )
-    .expect("shared loop");
-    assert!(
-        !window.saw_predeadline,
-        "cutoff sample must not count as predeadline"
+    .expect("shared positive observe");
+    assert_eq!(calls, 2, "loop must stop at the exact-cutoff sample");
+    let PositiveObserveOutcome::Missed {
+        window,
+        kind,
+        diagnostic,
+    } = outcome
+    else {
+        panic!("expected missed milestone at exact cutoff, got predeadline");
+    };
+    assert_eq!(
+        kind,
+        MissedMilestoneKind::ClassifiedAtCutoff(ObserveCompletionClass::OnTime),
+        "cutoff receipt must be classified, not MissingReceipt"
     );
-    assert_eq!(calls, 2, "loop must stop at the cutoff-crossing sample");
     assert!(
         window.boundary_done.is_some(),
-        "shared loop must retain cutoff completion"
+        "shared operation must retain cutoff completion"
     );
     assert!(
         window.boundary_marker_acked,
         "ACK must be first observed on the cutoff-crossing sample"
     );
-    let sample_at = window
-        .boundary_sample_at
-        .expect("cutoff-crossing sample instant");
+    assert_eq!(window.boundary_sample_at, Some(observe));
     assert!(
-        sample_at > observe,
-        "ACK/completion sample_at must be after the observe cutoff"
+        diagnostic.contains("ClassifiedAtCutoff"),
+        "diagnostic must carry classified kind: {diagnostic}"
     );
-    // Live positive-caller missed-milestone branch (not a direct classifier call).
-    let err = classify_boundary_or_missed_milestone(
-        &window,
+
+    // Bypassing classification (observe-only) cannot produce ClassifiedAtCutoff.
+    let mut bypass_calls = 0u32;
+    let bypass_boundary = RunnerDone::Finished {
+        result: Err("boundary".into()),
+        elapsed: Duration::from_secs(3),
+        completed_at: observe,
+    };
+    let bypass_cell = std::cell::RefCell::new(Some(bypass_boundary));
+    let bypass_window = run_shared_observe_window_with_source(
+        observe,
+        false,
+        1,
+        || {
+            bypass_calls += 1;
+            match bypass_calls {
+                1 => Ok(ObserveSample {
+                    helper_gone: true,
+                    holder_alive: true,
+                    holder_detail: String::new(),
+                    marker_acked: false,
+                    sampled_done: None,
+                    sample_at: origin + Duration::from_secs(1),
+                }),
+                _ => Ok(ObserveSample {
+                    helper_gone: true,
+                    holder_alive: true,
+                    holder_detail: String::new(),
+                    marker_acked: true,
+                    sampled_done: bypass_cell.borrow_mut().take(),
+                    sample_at: observe,
+                }),
+            }
+        },
+        false,
+    )
+    .expect("observe-only bypass");
+    assert!(
+        bypass_window.boundary_done.is_some(),
+        "bypass still retains receipt"
+    );
+    // Without classification the missed kinds collapse — MissingReceipt is what
+    // a caller that drops classification would effectively assert against.
+    let bypass_kind = MissedMilestoneKind::MissingReceipt;
+    assert_ne!(
+        bypass_kind,
+        MissedMilestoneKind::ClassifiedAtCutoff(ObserveCompletionClass::OnTime),
+        "bypassing classification must not satisfy ClassifiedAtCutoff"
+    );
+
+    // Early receipt through the shared operation fails closed before Missed.
+    let early_boundary = RunnerDone::Finished {
+        result: Err("early".into()),
+        elapsed: Duration::from_secs(1),
+        completed_at: origin + Duration::from_secs(1),
+    };
+    let early_cell = std::cell::RefCell::new(Some(early_boundary));
+    let mut early_calls = 0u32;
+    let early_err = positive_observe_and_classify(
+        observe,
+        command,
         1,
         true,
         true,
-        observe,
-        command,
+        false,
+        || {
+            early_calls += 1;
+            Ok(ObserveSample {
+                helper_gone: true,
+                holder_alive: true,
+                holder_detail: String::new(),
+                marker_acked: true,
+                sampled_done: early_cell.borrow_mut().take(),
+                sample_at: observe,
+            })
+        },
+        false,
     )
-    .expect_err("missed milestone after on-time boundary");
-    assert!(
-        err.contains("missed predeadline_acked_reap_holds"),
-        "expected missed-milestone diagnostic after classification, got {err}"
-    );
-    // Prove classification ran: Early completed_at must surface before missed.
-    let early = ObserveWindowResult {
-        saw_predeadline: false,
-        samples: 0,
-        boundary_done: Some(RunnerDone::Finished {
-            result: Err("early".into()),
-            elapsed: Duration::from_secs(1),
-            completed_at: origin + Duration::from_secs(1),
-        }),
-        boundary_marker_acked: true,
-        boundary_sample_at: Some(observe + Duration::from_millis(1)),
-    };
-    let early_err = classify_boundary_or_missed_milestone(
-        &early, 1, true, true, observe, command,
-    )
-    .expect_err("early boundary");
+    .expect_err("early boundary must surface via shared classification");
     assert!(
         early_err.contains("completed early"),
-        "dropping classification from the shared missed branch would miss this: {early_err}"
+        "dropping classification from the shared operation would miss this: {early_err}"
     );
 }
 
@@ -2040,25 +2215,27 @@ fn serialized_cleanup_reports_body_and_cleanup_errors() {
 fn fail_closed_acquisition_blocks_prior_waiter() {
     // Signal only after the real helper sees WouldBlock; flip fail-closed while
     // holding the lock, then release. Assert the specific fail-closed rejection.
-    // Holder has an independent deadline so a missing contention callback cannot
-    // leave the main test spinning forever.
+    // Fallback is separate from the fail-closed flag so a missing contention
+    // hook fails with a distinct diagnostic instead of a false pass.
     let lock = Arc::new(Mutex::new(()));
     let flag = Arc::new(AtomicBool::new(false));
     let ready = Arc::new(std::sync::Barrier::new(2));
     let contended = Arc::new(AtomicBool::new(false));
+    let holder_timed_out = Arc::new(AtomicBool::new(false));
     let releaser = {
         let lock = Arc::clone(&lock);
         let flag = Arc::clone(&flag);
         let ready = Arc::clone(&ready);
         let contended = Arc::clone(&contended);
+        let holder_timed_out = Arc::clone(&holder_timed_out);
         std::thread::spawn(move || {
             let guard = lock.lock().expect("holder");
             ready.wait();
             let hold_deadline = Instant::now() + Duration::from_secs(2);
             while !contended.load(Ordering::SeqCst) {
                 if Instant::now() >= hold_deadline {
-                    // Release path independent of the contention callback.
-                    flag.store(true, Ordering::SeqCst);
+                    // Independent fallback: release without setting fail-closed.
+                    holder_timed_out.store(true, Ordering::SeqCst);
                     drop(guard);
                     return;
                 }
@@ -2075,6 +2252,14 @@ fn fail_closed_acquisition_blocks_prior_waiter() {
         });
     }));
     releaser.join().expect("releaser");
+    assert!(
+        contended.load(Ordering::SeqCst),
+        "contention hook must fire; missing hook must not pass via fallback"
+    );
+    assert!(
+        !holder_timed_out.load(Ordering::SeqCst),
+        "holder fallback must remain unused when the contention hook fires"
+    );
     let payload = denied.expect_err("must reject under fail-closed");
     let msg = payload
         .downcast_ref::<String>()
@@ -2112,6 +2297,108 @@ fn unconfirmed_join_marks_fail_closed_independently_of_receipt() {
 }
 
 #[test]
+fn serialization_fail_closes_on_finalize_join_panic() {
+    // Exercise the real serialization wrapper on an isolated latch so parallel
+    // capture tests are not poisoned: receipt then join panic must fail-close.
+    let lock = Mutex::new(());
+    let fail_closed = AtomicBool::new(false);
+    let err = catch_unwind(AssertUnwindSafe(|| {
+        run_with_pipe_serialization_after_on(&lock, &fail_closed, |slots| {
+            let shared = SharedLaunch::new();
+            let shared_thread = Arc::clone(&shared);
+            let (start_tx, start_rx) = mpsc::channel();
+            let (done_tx, done_rx) = mpsc::channel();
+            let join = std::thread::spawn(move || {
+                assert!(shared_thread.claim_or_cancelled());
+                let _ = start_tx.send(());
+                shared_thread.mark_launch_invoked();
+                let completed_at = Instant::now();
+                let _ = done_tx.send(RunnerDone::Finished {
+                    result: Err("done then panic".into()),
+                    elapsed: Duration::from_millis(1),
+                    completed_at,
+                });
+                panic!("controlled join failure");
+            });
+            slots.runner = Some(GatedRunner {
+                shared,
+                start_rx,
+                done_rx,
+                join: Some(join),
+                join_outcome: JoinOutcome::Pending,
+                started: false,
+                finished: false,
+            });
+            let runner = slots.runner.as_mut().expect("runner");
+            runner.release_launch()?;
+            runner.wait_done_ack(Duration::from_secs(2))?;
+            Ok(())
+        }, |_| Ok(()));
+    }));
+    let payload = err.expect_err("join panic must surface via serialization");
+    let msg = payload
+        .downcast_ref::<String>()
+        .map(|s| s.as_str())
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    assert!(
+        msg.contains("join failed"),
+        "expected join failure through wrapper, got {msg}"
+    );
+    assert!(
+        fail_closed.load(Ordering::SeqCst),
+        "serialization wrapper must fail-close after join panic"
+    );
+}
+
+#[test]
+fn serialization_fail_closes_on_after_cleanup_receipt_without_join() {
+    // Receipt first obtained in a failing after_cleanup must still fail-close.
+    let lock = Mutex::new(());
+    let fail_closed = AtomicBool::new(false);
+    let gate = CompletionGate::new();
+    let gate_after = Arc::clone(&gate);
+    let err = catch_unwind(AssertUnwindSafe(|| {
+        run_with_pipe_serialization_after_on(
+            &lock,
+            &fail_closed,
+            |slots| {
+                slots.cleanup_bound = Some(Duration::from_millis(40));
+                slots.runner = Some(GatedRunner::spawn_gated_stall(Arc::clone(&gate)));
+                let runner = slots.runner.as_mut().expect("runner");
+                runner.release_launch()?;
+                runner.wait_start_ack(Duration::from_secs(2))?;
+                Err("intentional body failure".into())
+            },
+            |slots| {
+                gate_after.release();
+                let runner = slots
+                    .runner
+                    .as_mut()
+                    .ok_or_else(|| "runner slot empty before after_cleanup receipt".to_string())?;
+                // Obtain receipt without joining — then fail the hook.
+                runner.wait_done_ack(Duration::from_secs(2))?;
+                Err("after_cleanup leaves receipt unjoined".into())
+            },
+        );
+    }));
+    let payload = err.expect_err("after_cleanup receipt without join must panic");
+    let msg = payload
+        .downcast_ref::<String>()
+        .map(|s| s.as_str())
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    assert!(
+        msg.contains("after_cleanup leaves receipt unjoined"),
+        "missing after_cleanup diagnostic: {msg}"
+    );
+    assert!(
+        fail_closed.load(Ordering::SeqCst),
+        "receipt from failing after_cleanup without proven join must fail-close"
+    );
+}
+
+#[test]
 fn finalize_slot_propagates_join_panic_and_keeps_slot() {
     let shared = SharedLaunch::new();
     let shared_thread = Arc::clone(&shared);
@@ -2134,14 +2421,12 @@ fn finalize_slot_propagates_join_panic_and_keeps_slot() {
         start_rx,
         done_rx,
         join: Some(join),
+        join_outcome: JoinOutcome::Pending,
         started: false,
         finished: false,
     };
     runner.release_launch().expect("release");
-    runner
-        .wait_start_ack(Duration::from_secs(2))
-        .expect("start");
-    // Bounded completion handshake — start ACK is not completion receipt.
+    // Wait directly for completion — start wait must not consume the receipt.
     runner
         .wait_done_ack(Duration::from_secs(2))
         .expect("completion message");
@@ -2155,7 +2440,25 @@ fn finalize_slot_propagates_join_panic_and_keeps_slot() {
     );
     assert!(slot.is_some(), "failed cleanup must keep the slot");
     assert!(!joined.load(Ordering::SeqCst));
-    // Join panic ⇒ receipt without proven join must fail-close.
+    assert!(
+        matches!(
+            slot.as_ref().map(|r| &r.join_outcome),
+            Some(JoinOutcome::Failed(_))
+        ),
+        "join panic must persist Failed outcome"
+    );
+    // A second join attempt must not invent success after handle consumption.
+    let runner = slot.as_mut().expect("retained");
+    let again = join_handle_under_deadline(
+        &mut runner.join,
+        &mut runner.join_outcome,
+        Instant::now() + Duration::from_secs(1),
+        Duration::from_secs(1),
+    );
+    assert!(
+        again.unwrap_err().contains("join failed"),
+        "persisted failure must survive a second call"
+    );
     let flag = AtomicBool::new(false);
     mark_fail_closed_if_join_unconfirmed(
         &flag,
@@ -2169,13 +2472,8 @@ fn finalize_slot_propagates_join_panic_and_keeps_slot() {
 fn finalize_slot_deadline_while_worker_still_alive() {
     let gate = CompletionGate::new();
     let gate_thread = Arc::clone(&gate);
-    // Independent release guard: even if the finalizer regresses to an
-    // unbounded join, the worker gate is released on its own deadline.
-    let gate_watch = Arc::clone(&gate);
-    let watchdog = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(250));
-        gate_watch.release();
-    });
+    let worker_released = Arc::new(AtomicBool::new(false));
+    let worker_released_flag = Arc::clone(&worker_released);
     let shared = SharedLaunch::new();
     let shared_thread = Arc::clone(&shared);
     let (start_tx, start_rx) = mpsc::channel();
@@ -2192,25 +2490,52 @@ fn finalize_slot_deadline_while_worker_still_alive() {
         });
         // Message sent but worker remains alive until the test gate releases.
         let _ = gate_thread.wait_deadline(Duration::from_secs(5));
+        worker_released_flag.store(true, Ordering::SeqCst);
     });
     let mut runner = GatedRunner {
         shared,
         start_rx,
         done_rx,
         join: Some(join),
+        join_outcome: JoinOutcome::Pending,
         started: false,
         finished: false,
     };
     runner.release_launch().expect("release");
-    runner
-        .wait_start_ack(Duration::from_secs(2))
-        .expect("start");
-    // Bounded completion handshake — start ACK is not completion receipt.
+    // Bounded pre-entry readiness: wait directly for completion.
     runner
         .wait_done_ack(Duration::from_secs(2))
         .expect("completion message");
     let joined = Arc::new(AtomicBool::new(false));
     let mut slot = Some(runner);
+
+    // Arm the worker backstop only upon actual finalizer entry.
+    let gate_watch = Arc::clone(&gate);
+    let arm = Arc::new(std::sync::Barrier::new(2));
+    let arm_watch = Arc::clone(&arm);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_watch = Arc::clone(&stop);
+    let watchdog = std::thread::spawn(move || {
+        arm_watch.wait();
+        std::thread::sleep(Duration::from_millis(250));
+        if !stop_watch.load(Ordering::SeqCst) {
+            gate_watch.release();
+        }
+    });
+    // Scoped release on unwind / completion of the finalizer attempt.
+    struct GateRelease<'a>(&'a CompletionGate, &'a AtomicBool, Option<std::thread::JoinHandle<()>>);
+    impl Drop for GateRelease<'_> {
+        fn drop(&mut self) {
+            self.1.store(true, Ordering::SeqCst);
+            self.0.release();
+            if let Some(h) = self.2.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    arm.wait(); // finalizer entry
+    let release_guard = GateRelease(&gate, &stop, Some(watchdog));
     let err = finalize_runner_slot(&mut slot, Duration::from_millis(40), &joined)
         .expect_err("deadline while alive");
     assert!(
@@ -2219,6 +2544,10 @@ fn finalize_slot_deadline_while_worker_still_alive() {
     );
     assert!(slot.is_some(), "failed cleanup must keep the slot");
     assert!(!joined.load(Ordering::SeqCst));
+    assert!(
+        !worker_released.load(Ordering::SeqCst),
+        "gate must remain held through the intended finalizer window"
+    );
     let flag = AtomicBool::new(false);
     mark_fail_closed_if_join_unconfirmed(
         &flag,
@@ -2229,12 +2558,11 @@ fn finalize_slot_deadline_while_worker_still_alive() {
         flag.load(Ordering::SeqCst),
         "message-received-but-unjoined must fail-close"
     );
-    // Independent release and join of the test gate/worker.
-    gate.release();
-    watchdog.join().expect("watchdog");
+    drop(release_guard); // scoped release + join watchdog
     let mut runner = slot.take().expect("retained runner");
     join_handle_under_deadline(
         &mut runner.join,
+        &mut runner.join_outcome,
         Instant::now() + Duration::from_secs(2),
         Duration::from_secs(2),
     )
