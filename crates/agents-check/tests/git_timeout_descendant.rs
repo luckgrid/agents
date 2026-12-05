@@ -31,6 +31,11 @@ const OBSERVE_MARGIN: Duration = Duration::from_secs(1);
 /// Serialize tests that observe `active_pipe_readers()` (process-global).
 static PIPE_READER_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+thread_local! {
+    static FINALIZE_SEEN_CELL: std::cell::RefCell<Option<Arc<AtomicBool>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LaunchPhase {
     Pending,
@@ -912,7 +917,10 @@ fn await_watchdog_after_start(
     }
 }
 
-fn finalize_runner_slot(runner: &mut Option<GatedRunner>) -> Result<(), String> {
+fn finalize_runner_slot(
+    runner: &mut Option<GatedRunner>,
+    bound: Duration,
+) -> Result<(), String> {
     let Some(r) = runner.as_mut() else {
         return Ok(());
     };
@@ -923,23 +931,72 @@ fn finalize_runner_slot(runner: &mut Option<GatedRunner>) -> Result<(), String> 
         return Ok(());
     }
     r.request_cancel();
-    match r.wait_finished(REAP_BOUND) {
+    match r.wait_finished(bound) {
         Ok(_) => Ok(()),
         Err(e) => Err(format!("bounded runner cleanup failed: {e}")),
     }
 }
 
+fn finalize_holder_slot(holder: &mut Option<PipeWriterChild>) -> Result<(), String> {
+    let Some(mut h) = holder.take() else {
+        return Ok(());
+    };
+    match h.teardown("scope_finalize_holder") {
+        Ok(receipt) if receipt.writers_gone => Ok(()),
+        Ok(_) => Err("scope holder finalize left writers alive".into()),
+        Err(e) => Err(format!("scope holder finalize: {e}")),
+    }
+}
+
+/// Explicit cleanup scope for capture tests: runner and holder live in slots
+/// from creation so fallible steps cannot Drop them before finalization.
+struct PipeCleanupSlots {
+    runner: Option<GatedRunner>,
+    holder: Option<PipeWriterChild>,
+    /// Optional override for runner cleanup bound (regression injection).
+    cleanup_bound: Option<Duration>,
+    /// Set only by [`finalize_pipe_slots`] — proves explicit finalizer ran.
+    finalize_seen: Arc<AtomicBool>,
+}
+
+fn finalize_pipe_slots(slots: &mut PipeCleanupSlots) -> Result<(), String> {
+    slots.finalize_seen.store(true, Ordering::SeqCst);
+    let bound = slots.cleanup_bound.unwrap_or(REAP_BOUND);
+    let mut errs = Vec::new();
+    if let Err(e) = finalize_runner_slot(&mut slots.runner, bound) {
+        errs.push(e);
+    }
+    if let Err(e) = finalize_holder_slot(&mut slots.holder) {
+        errs.push(e);
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs.join("; "))
+    }
+}
+
 /// Hold the reader-count serialization lock for the whole body+cleanup, catch
-/// panics, and always finalize any pending runner before the lock is released.
+/// panics, and always run the explicit finalizer before the lock is released.
 fn run_with_pipe_serialization(
-    body: impl FnOnce(&mut Option<GatedRunner>) -> Result<(), String>,
+    body: impl FnOnce(&mut PipeCleanupSlots) -> Result<(), String>,
 ) {
+    let finalize_seen = Arc::new(AtomicBool::new(false));
+    let mut slots = PipeCleanupSlots {
+        runner: None,
+        holder: None,
+        cleanup_bound: None,
+        finalize_seen: Arc::clone(&finalize_seen),
+    };
     let _serial = PIPE_READER_TEST_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let mut runner: Option<GatedRunner> = None;
-    let body_outcome = catch_unwind(AssertUnwindSafe(|| body(&mut runner)));
-    let cleanup = finalize_runner_slot(&mut runner);
+    let body_outcome = catch_unwind(AssertUnwindSafe(|| body(&mut slots)));
+    let cleanup = finalize_pipe_slots(&mut slots);
+    debug_assert!(
+        finalize_seen.load(Ordering::SeqCst),
+        "explicit finalizer must always run"
+    );
     match (body_outcome, cleanup) {
         (Ok(Ok(())), Ok(())) => {}
         (Ok(Err(e)), Ok(())) => panic!("test body failed: {e}"),
@@ -1014,7 +1071,7 @@ fn wait_readers_idle(bound: Duration) -> Result<(), String> {
 
 #[test]
 fn retained_pipe_reader_lifetime_is_bounded() {
-    run_with_pipe_serialization(|runner_slot| {
+    run_with_pipe_serialization(|slots| {
         let s = stamp("descendant");
         let dir = std::env::temp_dir().join(&s);
         let _ = fs::create_dir_all(&dir);
@@ -1027,13 +1084,15 @@ fn retained_pipe_reader_lifetime_is_bounded() {
         let _ = fs::remove_file(&exit_marker);
         let _ = fs::remove_file(&cleanup_log);
 
-        let mut holder = PipeWriterChild::spawn(
+        // Own holder in the cleanup slot immediately at creation.
+        slots.holder = Some(PipeWriterChild::spawn(
             &ready,
             &ack,
             cleanup_log.clone(),
             2000,
             8000,
-        )?;
+        )?);
+        let holder = slots.holder.as_mut().expect("holder slot");
 
         let command_limit = Duration::from_secs(4);
         let observe_bound = capture_observe_bound(command_limit);
@@ -1043,7 +1102,9 @@ fn retained_pipe_reader_lifetime_is_bounded() {
             .env("EXIT_MARKER", &exit_marker)
             .env("ACK_BOUND_MS", "30000");
 
-        let mut runner = GatedRunner::spawn_command(cmd, command_limit);
+        // Own runner in the cleanup slot immediately at creation.
+        slots.runner = Some(GatedRunner::spawn_command(cmd, command_limit));
+        let runner = slots.runner.as_mut().expect("runner slot");
         let launch_start = Instant::now();
         runner.release_launch()?;
         runner.wait_start_ack(Duration::from_secs(2))?;
@@ -1057,8 +1118,8 @@ fn retained_pipe_reader_lifetime_is_bounded() {
         while launch_start.elapsed() < observe_bound {
             if predeadline_acked_reap_holds(
                 helper_pid,
-                &mut holder,
-                &mut runner,
+                holder,
+                runner,
                 &exit_marker,
                 launch_start,
                 observe_bound,
@@ -1082,11 +1143,7 @@ fn retained_pipe_reader_lifetime_is_bounded() {
             ));
         }
 
-        *runner_slot = Some(runner);
-        let done = runner_slot
-            .as_mut()
-            .expect("runner")
-            .wait_finished(Duration::from_secs(6))?;
+        let done = runner.wait_finished(Duration::from_secs(6))?;
         let RunnerDone::Finished { result, elapsed } = done else {
             return Err(format!("unexpected runner done: {done:?}"));
         };
@@ -1109,6 +1166,8 @@ fn retained_pipe_reader_lifetime_is_bounded() {
             ));
         }
         let receipt = holder.teardown("normal_path_reap")?;
+        // Body completed holder teardown; clear slot so scope finalize is a no-op.
+        let _ = slots.holder.take();
         if !receipt.writers_gone {
             return Err("writers_gone expected".into());
         }
@@ -1198,7 +1257,7 @@ fn retained_pipe_missing_readiness_is_bounded() {
 
 #[test]
 fn retained_pipe_ignored_ack_cannot_meet_predeadline_exit() {
-    run_with_pipe_serialization(|runner_slot| {
+    run_with_pipe_serialization(|slots| {
         let s = stamp("ignore-ack-neg");
         let dir = std::env::temp_dir().join(&s);
         let _ = fs::create_dir_all(&dir);
@@ -1210,13 +1269,14 @@ fn retained_pipe_ignored_ack_cannot_meet_predeadline_exit() {
         let _ = fs::remove_file(&ack);
         let _ = fs::remove_file(&exit_marker);
 
-        let mut holder = PipeWriterChild::spawn(
+        slots.holder = Some(PipeWriterChild::spawn(
             &ready,
             &ack,
             cleanup_log.clone(),
             2000,
             8000,
-        )?;
+        )?);
+        let holder = slots.holder.as_mut().expect("holder slot");
 
         let command_limit = Duration::from_secs(4);
         let observe_bound = capture_observe_bound(command_limit);
@@ -1226,7 +1286,8 @@ fn retained_pipe_ignored_ack_cannot_meet_predeadline_exit() {
             .env("EXIT_MARKER", &exit_marker)
             .env("LIFE_MS", "8000");
 
-        let mut runner = GatedRunner::spawn_command(cmd, command_limit);
+        slots.runner = Some(GatedRunner::spawn_command(cmd, command_limit));
+        let runner = slots.runner.as_mut().expect("runner slot");
         let launch_start = Instant::now();
         runner.release_launch()?;
         runner.wait_start_ack(Duration::from_secs(2))?;
@@ -1237,7 +1298,8 @@ fn retained_pipe_ignored_ack_cannot_meet_predeadline_exit() {
         poll_file_nonempty(&ack, Duration::from_secs(2))?;
 
         let mut samples = 0u32;
-        while launch_start.elapsed() < observe_bound {
+        loop {
+            // Sample process/runner state BEFORE reading the clock.
             if !proc_exists(helper_pid) {
                 return Err(format!(
                     "ignored-ACK helper {helper_pid} died before observe_bound"
@@ -1249,7 +1311,6 @@ fn retained_pipe_ignored_ack_cannot_meet_predeadline_exit() {
                     holder.read_stderr()
                 ));
             }
-            // Independent pending-channel sample (not via shared predicate short-circuit).
             match runner.try_recv()? {
                 None => {}
                 Some(done) => {
@@ -1258,11 +1319,15 @@ fn retained_pipe_ignored_ack_cannot_meet_predeadline_exit() {
                     ));
                 }
             }
+            // Only count samples still before the observation deadline.
+            if launch_start.elapsed() >= observe_bound {
+                break;
+            }
             samples += 1;
             if predeadline_acked_reap_holds(
                 helper_pid,
-                &mut holder,
-                &mut runner,
+                holder,
+                runner,
                 &exit_marker,
                 launch_start,
                 observe_bound,
@@ -1272,21 +1337,24 @@ fn retained_pipe_ignored_ack_cannot_meet_predeadline_exit() {
             std::thread::sleep(Duration::from_millis(10));
         }
         if samples == 0 {
-            return Err("observation window produced zero samples".into());
+            return Err("observation window produced zero pre-deadline samples".into());
         }
         if exit_marker.exists() {
             return Err("ignore-ack must not write acked_exit".into());
         }
 
-        *runner_slot = Some(runner);
-        let done = runner_slot
-            .as_mut()
-            .expect("runner")
-            .wait_finished(Duration::from_secs(6))?;
-        if !matches!(done, RunnerDone::Finished { .. }) {
+        let done = runner.wait_finished(Duration::from_secs(6))?;
+        let RunnerDone::Finished { elapsed, .. } = done else {
             return Err(format!("expected Finished, got {done:?}"));
+        };
+        // Completion must not be an early finish noticed only in the final wait.
+        if elapsed < observe_bound {
+            return Err(format!(
+                "runner completed too early ({elapsed:?} < observe_bound {observe_bound:?})"
+            ));
         }
         let receipt = holder.teardown("ignore_ack_cleanup")?;
+        let _ = slots.holder.take();
         if !receipt.writers_gone {
             return Err("holder teardown incomplete".into());
         }
@@ -1338,17 +1406,20 @@ fn cancel_after_release_before_claim_never_invokes_launch() {
 
 #[test]
 fn serialized_cleanup_reports_failing_body_with_pending_runner() {
-    // Focused coverage: body fails while a claimed runner is still pending;
-    // cleanup must run under the serialization lock and surface visibly.
-    let err = std::panic::catch_unwind(|| {
-        run_with_pipe_serialization(|runner_slot| {
-            let mut runner = GatedRunner::spawn_stall(Duration::from_secs(30));
+    // Body fails with a pending claimed runner; explicit finalizer must run and
+    // complete cleanup (marker set) before the serialization lock is released.
+    let err = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        run_with_pipe_serialization(|slots| {
+            FINALIZE_SEEN_CELL.with(|c| {
+                *c.borrow_mut() = Some(Arc::clone(&slots.finalize_seen));
+            });
+            slots.runner = Some(GatedRunner::spawn_stall(Duration::from_secs(30)));
+            let runner = slots.runner.as_mut().expect("runner");
             runner.release_launch()?;
             runner.wait_start_ack(Duration::from_secs(2))?;
-            *runner_slot = Some(runner);
             Err("intentional body failure with pending runner".into())
         });
-    });
+    }));
     let payload = err.expect_err("body failure must panic via helper");
     let msg = payload
         .downcast_ref::<String>()
@@ -1359,8 +1430,55 @@ fn serialized_cleanup_reports_failing_body_with_pending_runner() {
         msg.contains("intentional body failure with pending runner"),
         "missing body failure in message: {msg}"
     );
-    // Cleanup should have cancelled the pending stall runner; either the message
-    // mentions cleanup or the panic was body-only after successful cleanup.
+    assert!(
+        !msg.contains("bounded runner cleanup failed"),
+        "cleanup should succeed after cancel; got: {msg}"
+    );
+    let seen = FINALIZE_SEEN_CELL.with(|c| c.borrow_mut().take());
+    let seen = seen.expect("finalize marker arc published");
+    assert!(
+        seen.load(Ordering::SeqCst),
+        "explicit finalizer must set finalize_seen before Drop could satisfy"
+    );
+}
+
+#[test]
+fn serialized_cleanup_reports_body_and_cleanup_errors() {
+    // Deterministic dual failure: body error + independently bounded cleanup
+    // failure (zero cleanup bound while runner still pending).
+    let err = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        run_with_pipe_serialization(|slots| {
+            FINALIZE_SEEN_CELL.with(|c| {
+                *c.borrow_mut() = Some(Arc::clone(&slots.finalize_seen));
+            });
+            slots.cleanup_bound = Some(Duration::from_millis(0));
+            slots.runner = Some(GatedRunner::spawn_stall(Duration::from_secs(30)));
+            let runner = slots.runner.as_mut().expect("runner");
+            runner.release_launch()?;
+            runner.wait_start_ack(Duration::from_secs(2))?;
+            Err("intentional body failure".into())
+        });
+    }));
+    let payload = err.expect_err("dual failure must panic");
+    let msg = payload
+        .downcast_ref::<String>()
+        .map(|s| s.as_str())
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    assert!(
+        msg.contains("intentional body failure"),
+        "missing body diagnostic: {msg}"
+    );
+    assert!(
+        msg.contains("bounded runner cleanup failed"),
+        "missing cleanup diagnostic: {msg}"
+    );
+    let seen = FINALIZE_SEEN_CELL.with(|c| c.borrow_mut().take());
+    let seen = seen.expect("finalize marker arc published");
+    assert!(
+        seen.load(Ordering::SeqCst),
+        "explicit finalizer must still run when cleanup fails"
+    );
 }
 
 #[test]
