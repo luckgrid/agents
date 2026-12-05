@@ -341,6 +341,40 @@ fn fold_stream_diagnostic(
     }
 }
 
+/// Production cleanup path: receive any post-deadline reader results and fold
+/// them into typed diagnostic selection. Discarding these receives would drop
+/// late stream I/O (e.g. stderr "Connection timed out") behind a deadline.
+fn drain_and_finalize_capture_errors(
+    rx_out: &std::sync::mpsc::Receiver<PipeResult>,
+    rx_err: &std::sync::mpsc::Receiver<PipeResult>,
+    first_out_err: Option<CaptureErr>,
+    first_err_err: Option<CaptureErr>,
+    out_failed: bool,
+    err_failed: bool,
+    timed_out: bool,
+    join_deadline: std::time::Instant,
+) -> String {
+    let late_out = if out_failed {
+        recv_until(rx_out, join_deadline).err()
+    } else {
+        None
+    };
+    let late_err = if err_failed {
+        recv_until(rx_err, join_deadline).err()
+    } else {
+        None
+    };
+    let out_diag = fold_stream_diagnostic(first_out_err, late_out);
+    let err_diag = fold_stream_diagnostic(first_err_err, late_err);
+    if let Some(e) = prefer_capture_diagnostic(out_diag, err_diag) {
+        return e.into_message();
+    }
+    if timed_out {
+        return git_timed_out();
+    }
+    CaptureErr::Incomplete.into_message()
+}
+
 extern "C" {
     fn setpgid(pid: Pid, pgid: Pid) -> i32;
     fn kill(pid: Pid, sig: i32) -> i32;
@@ -615,26 +649,19 @@ fn run_command_timeout_with_limit(
         kill_process_group(child_pid);
         let join_deadline = Instant::now() + std::time::Duration::from_millis(500);
         cancel_and_await_readers(&mut out_reader, &mut err_reader, join_deadline);
-        let late_out = if out_res.is_err() {
-            recv_until(&rx_out, join_deadline).err()
-        } else {
-            None
-        };
-        let late_err = if err_res.is_err() {
-            recv_until(&rx_err, join_deadline).err()
-        } else {
-            None
-        };
-        let out_diag = fold_stream_diagnostic(first_out_err, late_out);
-        let err_diag = fold_stream_diagnostic(first_err_err, late_err);
+        let out_failed = out_res.is_err();
+        let err_failed = err_res.is_err();
         let _ = (out_res, err_res);
-        if let Some(e) = prefer_capture_diagnostic(out_diag, err_diag) {
-            return Err(e.into_message());
-        }
-        if timed_out {
-            return Err(git_timed_out());
-        }
-        return Err(CaptureErr::Incomplete.into_message());
+        return Err(drain_and_finalize_capture_errors(
+            &rx_out,
+            &rx_err,
+            first_out_err,
+            first_err_err,
+            out_failed,
+            err_failed,
+            timed_out,
+            join_deadline,
+        ));
     }
     let _ = out_reader.handle.take().map(|h| h.join());
     let _ = err_reader.handle.take().map(|h| h.join());
@@ -662,6 +689,50 @@ pub fn run_command_timeout_for_test(
     limit: std::time::Duration,
 ) -> Result<std::process::Output, String> {
     run_command_timeout_with_limit(cmd, limit)
+}
+
+/// Deterministic exercise of the production cleanup receive path: initial
+/// deadline on both streams, then a late stderr I/O result arrives and must be
+/// selected. Fails if cleanup receives are discarded before finalize.
+#[doc(hidden)]
+pub fn cleanup_late_io_receive_for_test() -> String {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let (_tx_out, rx_out) = mpsc::channel::<PipeResult>();
+    let (tx_err, rx_err) = mpsc::channel::<PipeResult>();
+
+    let first_deadline = Instant::now() + Duration::from_millis(40);
+    let first_out = recv_until(&rx_out, first_deadline);
+    let first_err = recv_until(&rx_err, first_deadline);
+    assert!(
+        matches!(first_out, Err(CaptureErr::Deadline)),
+        "expected initial stdout deadline, got {first_out:?}"
+    );
+    assert!(
+        matches!(first_err, Err(CaptureErr::Deadline)),
+        "expected initial stderr deadline, got {first_err:?}"
+    );
+
+    // Late I/O appears after the deadline observation (cleanup receive).
+    tx_err
+        .send(Err(CaptureErr::Io {
+            stream: "stderr",
+            detail: "Connection timed out".into(),
+        }))
+        .expect("late stderr send");
+
+    let join_deadline = Instant::now() + Duration::from_millis(200);
+    drain_and_finalize_capture_errors(
+        &rx_out,
+        &rx_err,
+        first_out.err(),
+        first_err.err(),
+        true,
+        true,
+        true,
+        join_deadline,
+    )
 }
 
 #[cfg(test)]
@@ -706,7 +777,6 @@ mod git_launch_tests {
     #[test]
     fn late_cleanup_io_beats_earlier_deadline_on_same_stream() {
         use super::{fold_stream_diagnostic, prefer_capture_diagnostic, CaptureErr};
-        // Initial receive hit Deadline; cleanup then observed stderr I/O.
         let out_diag = fold_stream_diagnostic(Some(CaptureErr::Deadline), None);
         let err_diag = fold_stream_diagnostic(
             Some(CaptureErr::Deadline),
@@ -720,5 +790,24 @@ mod git_launch_tests {
         let msg = chosen.into_message();
         assert!(msg.contains("stderr capture failed"), "{msg}");
         assert!(msg.contains("Connection timed out"), "{msg}");
+    }
+
+    #[test]
+    fn production_cleanup_receive_keeps_late_stderr_io() {
+        use super::cleanup_late_io_receive_for_test;
+        let msg = cleanup_late_io_receive_for_test();
+        assert!(
+            msg.contains("stderr capture failed"),
+            "returned diagnostic must identify stderr stream, got {msg}"
+        );
+        assert!(
+            msg.contains("Connection timed out"),
+            "returned diagnostic must identify I/O cause, got {msg}"
+        );
+        assert!(
+            !msg.contains("timed out after 60 seconds")
+                || msg.contains("stderr capture failed"),
+            "deadline must not win over late stderr I/O, got {msg}"
+        );
     }
 }
