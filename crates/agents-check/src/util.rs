@@ -380,6 +380,7 @@ extern "C" {
     fn kill(pid: Pid, sig: i32) -> i32;
     fn poll(fds: *mut PollFd, nfds: LibcNfdsT, timeout: i32) -> i32;
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    fn waitid(idtype: i32, id: u32, infop: *mut u8, options: i32) -> i32;
 }
 type Pid = i32;
 type LibcNfdsT = usize;
@@ -407,6 +408,12 @@ const POLLHUP: i16 = 0x10;
 const F_GETFL: i32 = 3;
 const F_SETFL: i32 = 4;
 const O_NONBLOCK: i32 = 0x800;
+const P_PID: i32 = 1;
+const WNOHANG: i32 = 1;
+const WEXITED: i32 = 4;
+const WNOWAIT: i32 = 0x0100_0000;
+/// Byte offset of `si_pid` in Linux 64-bit `siginfo_t` for SIGCHLD.
+const SI_PID_OFFSET: usize = 16;
 
 /// Put `fd` in nonblocking mode; any failure is returned, never ignored.
 fn set_nonblocking(fd: i32) -> std::io::Result<()> {
@@ -426,7 +433,8 @@ fn owned_pgid(pid: u32) -> Option<i32> {
     }
 }
 
-/// SIGKILL the process group led by `child` while `child` is still unreaped:
+/// SIGKILL the process group led by `child` while `child` is still unreaped
+/// (never after a reap; there is no post-reap group signalling):
 /// the unreaped leader pins its PID, so the group id cannot belong to an
 /// unrelated process. Refuses ids that would signal self/everything.
 fn kill_owned_group(child: &std::process::Child) {
@@ -437,18 +445,25 @@ fn kill_owned_group(child: &std::process::Child) {
     }
 }
 
-/// SIGKILL the group of an already-reaped leader, only if some process still
-/// has that group id (probe with signal 0). An empty group means the id may be
-/// recycled, so nothing is signalled. Residual: a recycled id that has already
-/// become a group leader is indistinguishable; the reap happens immediately
-/// before this call to keep that window minimal.
-fn kill_reaped_group_if_live(pid: u32) {
-    if let Some(pgid) = owned_pgid(pid) {
-        unsafe {
-            if kill(-pgid, 0) == 0 {
-                let _ = kill(-pgid, 9);
+#[repr(C, align(8))]
+struct SigInfo([u8; 128]);
+
+/// True once the direct child has exited but is still unreaped (WNOWAIT), so
+/// its PID (and therefore its process group id) cannot be recycled yet.
+fn leader_exited_unreaped(pid: u32) -> std::io::Result<bool> {
+    let mut si = SigInfo([0; 128]);
+    loop {
+        let rc = unsafe { waitid(P_PID, pid, si.0.as_mut_ptr(), WEXITED | WNOHANG | WNOWAIT) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
             }
+            return Err(err);
         }
+        let mut raw = [0u8; 4];
+        raw.copy_from_slice(&si.0[SI_PID_OFFSET..SI_PID_OFFSET + 4]);
+        return Ok(i32::from_ne_bytes(raw) == pid as i32);
     }
 }
 
@@ -693,12 +708,18 @@ fn run_command_timeout_with_limit(
     let mut timed_out = false;
     let mut reap_err: Option<String> = None;
     loop {
-        match child.try_wait() {
-            Ok(Some(s)) => {
-                status = Some(s);
+        match leader_exited_unreaped(child_pid) {
+            Ok(true) => {
+                // Exited but unreaped: the zombie pins the pgid, so the group
+                // signal reaches only our group. Then reap immediately.
+                kill_owned_group(&child);
+                match reap_bounded(&mut child, REAP_BOUND) {
+                    Ok(s) => status = Some(s),
+                    Err(e) => reap_err = Some(e),
+                }
                 break;
             }
-            Ok(None) => {
+            Ok(false) => {
                 if Instant::now() >= deadline {
                     if let Err(e) = kill_and_reap_bounded(&mut child, REAP_BOUND) {
                         reap_err = Some(e);
@@ -709,11 +730,15 @@ fn run_command_timeout_with_limit(
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
             Err(e) => {
-                let _ = kill_and_reap_bounded(&mut child, REAP_BOUND);
+                let reaped = kill_and_reap_bounded(&mut child, REAP_BOUND);
                 cancel_and_await_readers(&mut out_reader, &mut err_reader, deadline);
                 let _ = recv_until(&rx_out, deadline);
                 let _ = recv_until(&rx_err, deadline);
-                return Err(git_did_not_run(&e));
+                let mut msg = git_did_not_run(&e);
+                if let Err(re) = reaped {
+                    msg = format!("{msg}; child ownership unconfirmed: {re}");
+                }
+                return Err(msg);
             }
         }
     }
@@ -726,11 +751,6 @@ fn run_command_timeout_with_limit(
     let first_err_err = err_res.as_ref().err().cloned();
     let capture_incomplete = out_res.is_err() || err_res.is_err();
     if timed_out || capture_incomplete {
-        // Timeout path already killed and reaped the owned group. Exit path:
-        // the leader was reaped, so only signal a group that is still live.
-        if !timed_out {
-            kill_reaped_group_if_live(child_pid);
-        }
         let join_deadline = Instant::now() + std::time::Duration::from_millis(500);
         cancel_and_await_readers(&mut out_reader, &mut err_reader, join_deadline);
         let out_failed = out_res.is_err();
@@ -755,6 +775,9 @@ fn run_command_timeout_with_limit(
     let _ = err_reader.handle.take().map(|h| h.join());
     let stdout = out_res.map_err(|e| e.into_message())?;
     let stderr = err_res.map_err(|e| e.into_message())?;
+    if let Some(e) = reap_err {
+        return Err(format!("git did not run: child ownership unconfirmed: {e}"));
+    }
     let status = status.ok_or_else(|| "git did not run: missing exit status".to_string())?;
     Ok(std::process::Output {
         status,
@@ -971,5 +994,45 @@ mod git_launch_tests {
                 h.join().expect("join");
             }
         }
+    }
+
+    #[test]
+    fn waitid_peek_leaves_child_unreaped_and_pid_matches() {
+        use super::{leader_exited_unreaped, reap_bounded, REAP_BOUND};
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "exit 3"])
+            .spawn()
+            .expect("spawn sh");
+        let pid = child.id();
+        let start = std::time::Instant::now();
+        while !leader_exited_unreaped(pid).expect("waitid") {
+            assert!(start.elapsed() < std::time::Duration::from_secs(5), "no exit");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(leader_exited_unreaped(pid).expect("second peek"), "still a zombie");
+        let status = reap_bounded(&mut child, REAP_BOUND).expect("reap");
+        assert_eq!(status.code(), Some(3));
+        assert!(leader_exited_unreaped(pid).is_err(), "reaped: peek must error");
+    }
+
+    #[test]
+    fn group_is_killed_while_leader_unreaped_and_no_post_reap_signal_exists() {
+        // Leader exits at once while a group descendant holds the pipes.
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "sleep 30 & echo $! >&2; exit 0"]);
+        let start = std::time::Instant::now();
+        let out = super::run_command_timeout_for_test(cmd, std::time::Duration::from_secs(10))
+            .expect("descendant must be killed so capture completes");
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        let pid: i32 = String::from_utf8_lossy(&out.stderr).trim().parse().expect("pid");
+        let t0 = std::time::Instant::now();
+        while std::path::Path::new(&format!("/proc/{pid}")).exists() {
+            assert!(t0.elapsed() < std::time::Duration::from_secs(3), "descendant alive");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // Structural guard: the post-reap signalling helper must stay gone.
+        let src = include_str!("util.rs");
+        let needle = ["kill_reaped", "_group"].concat();
+        assert_eq!(src.matches(&needle).count(), 0);
     }
 }
