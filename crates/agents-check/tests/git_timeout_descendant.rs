@@ -23,6 +23,8 @@ use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 const FIXTURE_ENV: &str = "AGENTS_CHECK_FIXTURE";
+/// Ownership token: the parent's PID, set only by `fixture_command`.
+const FIXTURE_OWNER_ENV: &str = "AGENTS_CHECK_FIXTURE_OWNER";
 const WORKER_FILTER: &str = "__fixture_worker_entry";
 const REAP_BOUND: Duration = Duration::from_secs(2);
 /// Margin before the runner's command deadline for capture-observation proofs.
@@ -128,11 +130,41 @@ fn reap_child_deadline(
     }
 }
 
+/// Absolute, existing regular-file path of this test binary, or an error.
+fn fixture_exe() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    if !exe.is_absolute() || !exe.is_file() {
+        return Err(format!("current_exe is not an absolute file: {}", exe.display()));
+    }
+    Ok(exe)
+}
+
 fn fixture_command(mode: &str) -> Command {
-    let mut cmd = Command::new(std::env::current_exe().expect("current_exe"));
+    let mut cmd = Command::new(fixture_exe().expect("fixture exe identity"));
     cmd.env(FIXTURE_ENV, mode)
+        .env(FIXTURE_OWNER_ENV, std::process::id().to_string())
         .args(["--exact", WORKER_FILTER, "--nocapture"]);
     cmd
+}
+
+/// Worker-side ownership check: the env and argv must be exactly what
+/// `fixture_command` produces, and the spawner must be our live parent.
+/// A stray inherited `AGENTS_CHECK_FIXTURE` must fail, never silently
+/// `exit(0)` the whole test binary.
+fn validate_fixture_ownership(
+    owner: Option<&str>,
+    parent: u32,
+    args: &[String],
+) -> Result<(), String> {
+    let owner = owner.ok_or("fixture env set without owner token")?;
+    let owner: u32 = owner.parse().map_err(|e| format!("bad owner token: {e}"))?;
+    if owner != parent {
+        return Err(format!("owner token {owner} is not parent {parent}"));
+    }
+    match args {
+        [_, a, b, c] if a == "--exact" && b == WORKER_FILTER && c == "--nocapture" => Ok(()),
+        _ => Err(format!("unexpected fixture argv: {args:?}")),
+    }
 }
 
 #[test]
@@ -140,8 +172,59 @@ fn __fixture_worker_entry() {
     let Ok(mode) = std::env::var(FIXTURE_ENV) else {
         return;
     };
+    let args: Vec<String> = std::env::args().collect();
+    let owner = std::env::var(FIXTURE_OWNER_ENV).ok();
+    if let Err(e) = validate_fixture_ownership(
+        owner.as_deref(),
+        std::os::unix::process::parent_id(),
+        &args,
+    ) {
+        eprintln!("fixture ownership rejected: {e}");
+        std::process::exit(99);
+    }
     let code = run_fixture_worker(&mode);
     std::process::exit(code);
+}
+
+#[test]
+fn fixture_ownership_rejects_invalid_identity() {
+    let argv = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let good = argv(&["exe", "--exact", WORKER_FILTER, "--nocapture"]);
+    assert!(validate_fixture_ownership(Some("42"), 42, &good).is_ok());
+    assert!(validate_fixture_ownership(None, 42, &good).is_err());
+    assert!(validate_fixture_ownership(Some("x"), 42, &good).is_err());
+    assert!(validate_fixture_ownership(Some("41"), 42, &good).is_err());
+    assert!(validate_fixture_ownership(Some("42"), 42, &argv(&["exe"])).is_err());
+    assert!(
+        validate_fixture_ownership(Some("42"), 42, &argv(&["exe", "--exact", "other", "--nocapture"]))
+            .is_err()
+    );
+    assert!(fixture_exe().is_ok());
+}
+
+#[test]
+fn stray_fixture_env_exits_nonzero_instead_of_succeeding() {
+    // Run the real worker entry without an owner token (inherited-env case).
+    let mut cmd = Command::new(fixture_exe().expect("exe"));
+    cmd.env(FIXTURE_ENV, "sleeper")
+        .env_remove(FIXTURE_OWNER_ENV)
+        .args(["--exact", WORKER_FILTER, "--nocapture"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut slot = Some(cmd.spawn().expect("spawn"));
+    let start = Instant::now();
+    let status = loop {
+        if let Some(st) = slot.as_mut().unwrap().try_wait().expect("try_wait") {
+            slot.take();
+            break st;
+        }
+        if start.elapsed() >= REAP_BOUND {
+            reap_child_deadline(&mut slot, REAP_BOUND).expect("reap");
+            panic!("worker without owner token did not exit promptly");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(status.code(), Some(99), "stray env must fail closed");
 }
 
 fn run_fixture_worker(mode: &str) -> i32 {
