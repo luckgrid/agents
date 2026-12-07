@@ -457,12 +457,15 @@ where
     use std::io::ErrorKind;
 
     let fd = pipe.as_raw_fd();
-    unsafe {
+    // Never enter the cancellation loop with a possibly blocking pipe.
+    let nonblocking = unsafe {
         let flags = libc_fcntl_get(fd, F_GETFL);
-        if flags >= 0 {
-            let _ = libc_fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+        if flags < 0 || libc_fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
         }
-    }
+    };
     let cancel = Arc::new(AtomicBool::new(false));
     let done = Arc::new(AtomicBool::new(false));
     let cancel_reader = Arc::clone(&cancel);
@@ -472,6 +475,12 @@ where
         let mut buf = Vec::new();
         let mut tmp = [0u8; 8192];
         let res = loop {
+            if let Err(ref error) = nonblocking {
+                break Err(CaptureErr::Io {
+                    stream,
+                    detail: format!("set nonblocking pipe: {error}"),
+                });
+            }
             if cancel_reader.load(Ordering::SeqCst) {
                 break Err(CaptureErr::Incomplete);
             }
