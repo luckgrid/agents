@@ -84,8 +84,10 @@ test "$(grep -c 'Command::new("git")' "$folder")" -eq 1
 echo "pass source: git only at folder probe + selftest fixture sites/argv"
 
 trace="$root/target/ag1-native-proof.strace"
-# Keep fixture scope and parser TEMP_ROOT aligned (AG-R7).
-export TMPDIR="${TMPDIR:-/tmp}"
+# Give this proof private fixture scope (AG-R7).
+proof_path="$(mktemp -d)"
+trap 'rm -rf "$proof_path"' EXIT
+export TMPDIR="$(realpath "$proof_path")"
 
 # Large -s avoids argv truncation (AG-R6: prefer collection over parser growth).
 set +e
@@ -99,7 +101,7 @@ if [[ "$ec" -ne 0 ]]; then
 fi
 
 export AG1_PROOF_LIB_DIR="$root/scripts"
-python3 - "$trace" "$git_real" "$bin_real" "$root" <<'PY'
+python3 -B - "$trace" "$git_real" "$bin_real" "$root" <<'PY'
 import os, sys
 sys.path.insert(0, os.environ["AG1_PROOF_LIB_DIR"])
 from ag1_native_proof_lib import evaluate_trace, missing_coverage
@@ -132,8 +134,6 @@ PY
 echo "pass strace: execve/execveat identity+coverage; no python3/check.sh"
 
 # PATH containing only agents-check + expected git (realpath target linked as git)
-proof_path="$(mktemp -d)"
-trap 'rm -rf "$proof_path"' EXIT
 cp "$bin" "$proof_path/agents-check"
 ln -s "$git_real" "$proof_path/git"
 set +e
@@ -150,10 +150,10 @@ echo "pass PATH: native self-test with no python3 on PATH (git allowed)"
 # R3-02: table-driven synthetic traces against the production classifier.
 synth_dir="$(mktemp -d "$proof_path/synthetic.XXXXXX")"
 export AG1_PROOF_LIB_DIR="$root/scripts"
-python3 - "$git_real" "$bin_real" "$root" "$synth_dir" <<'SYN'
+python3 -B - "$git_real" "$bin_real" "$root" "$synth_dir" <<'SYN'
 import os, sys
 sys.path.insert(0, os.environ["AG1_PROOF_LIB_DIR"])
-from ag1_native_proof_lib import evaluate_trace
+from ag1_native_proof_lib import evaluate_trace, parse_argv_list, parse_result_outside_quotes
 
 git_real, bin_real, agents_root, synth_dir = sys.argv[1:5]
 TEMP_ROOT = os.path.realpath(synth_dir)
@@ -172,8 +172,12 @@ def check(body: str):
     )
     return (not pf and not un), pf, un, seen
 
+native_launch = f'execve("{bin_real}", ["{bin_real}", "--engine", "native", "--self-test"], 0x0 /* 22 vars */) = 0\n'
 cases = []
-cases.append(("exact-bin", f'execve("{bin_real}", ["{bin_real}", "--engine", "native"], 0x0 /* 22 vars */) = 0\n', True))
+cases.append(("exact-bin", "12345 " + native_launch, True))
+cases.append(("absolute-execveat", native_launch.replace("execve(", "execveat(AT_FDCWD, ").replace(") = 0", ", 0) = 0"), True))
+cases.append(("repeat-native-launch", native_launch * 2, False))
+cases.append(("wrong-engine", native_launch.replace('"native"', '"shell"'), False))
 cases.append(("impostor-basename", 'execve("/tmp/evil/agents-check", ["/tmp/evil/agents-check"], 0x0 /* 0 vars */) = 0\n', False))
 cases.append(("innocent", 'execve("/usr/bin/true", ["/usr/bin/true"], 0x0 /* 0 vars */) = 0\n', False))
 cases.append(("wrong-argv0-as-git-path-ok-but-args-bad", f'execve("{git_real}", ["not-git", "-C", "{probe_ok}", "-c", "core.fsmonitor=false", "rev-parse", "--show-toplevel"], 0x0 /* 0 vars */) = 0\n', False))
@@ -193,9 +197,12 @@ cases.append(("truncated", f'execve("{git_real}", ["{git_real}", "-C", "/tmp", "
 cases.append(("unfinished", 'execve("/bin/git",  <unfinished ...>\n', False))
 cases.append(("null-argv", 'execve("/bin/git", NULL, 0x0 /* 0 vars */) = 0\n', False))
 cases.append(("execveat-rel", 'execveat(3, "git", ["git"], 0x0 /* 0 vars */) = 0\n', False))
-cases.append(("quoted-apparent-result", f'execve("{bin_real}", ["{bin_real}", "weird=) = 0"], 0x0 /* 0 vars */) = 0\n', True))
+quoted = f'execve("{bin_real}", ["{bin_real}", "weird=) = 0"], 0x0 /* 0 vars */) = -1 ENOENT\n'
+_, argv_end, error = parse_argv_list(quoted, quoted.index("["))
+assert error is None and parse_result_outside_quotes(quoted, argv_end) == (-1, None)
+cases.append(("unresolved-failed-exec", 'execve("/usr/bin/true", NULL, 0x0) = -1 EFAULT\n', False))
 cases.append(("resumed-success", 'execve resumed> ) = 0\n', False))
-cases.append(("failed-then-ok", f'execve("/no/such/git", ["{git_real}"], 0x0 /* 0 vars */) = -1 ENOENT (No such file or directory)\nexecve("{bin_real}", ["{bin_real}"], 0x0 /* 0 vars */) = 0\n', True))
+cases.append(("failed-then-ok", f'execve("/no/such/git", ["{git_real}"], 0x0 /* 0 vars */) = -1 ENOENT (No such file or directory)\n' + native_launch, True))
 cases.append(("fixture-ok", f'execve("{git_real}", ["{git_real}", "-C", "{FIX}", "init", "-q", "--template="], 0x0 /* 0 vars */) = 0\n', True))
 
 failed=[]

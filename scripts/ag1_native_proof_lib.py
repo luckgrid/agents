@@ -7,9 +7,9 @@ import re
 from typing import Dict, List, Optional, Tuple
 
 OCT = re.compile(r"^[0-7]{1,3}$")
-EXECVE_RE = re.compile(r'execve\("(?P<path>(?:\\.|[^"\\])*)",\s*(?P<argv>\[)')
+EXECVE_RE = re.compile(r'^\s*(?:\d+\s+)?execve\("(?P<path>(?:\\.|[^"\\])*)",\s*(?P<argv>\[)')
 EXECVEAT_RE = re.compile(
-    r'execveat\((?P<dirfd>AT_FDCWD|-?\d+)\s*,\s*"(?P<path>(?:\\.|[^"\\])*)",\s*(?P<argv>\[)'
+    r'^\s*(?:\d+\s+)?execveat\((?P<dirfd>AT_FDCWD|-?\d+)\s*,\s*"(?P<path>(?:\\.|[^"\\])*)",\s*(?P<argv>\[)'
 )
 REQUIRED = ("probe-rev-parse", "probe-ls-files", "fixture-init", "fixture-add")
 
@@ -209,6 +209,7 @@ def evaluate_trace(
 
     seen = {k: 0 for k in REQUIRED}
     failed_path_lookups = 0
+    native_launches = 0
     unexpected: list = []
     parse_fail: list = []
 
@@ -217,33 +218,7 @@ def evaluate_trace(
             continue
         call, m = match_exec(line)
         if not m:
-            if (
-                "unfinished" in line
-                or "<unfinished" in line
-                or re.search(r"execve(at)?\(", line)
-                or re.search(r"execve(at)? resumed>", line)
-            ):
-                open_idx = line.find("(")
-                rc, rerr = parse_result_outside_quotes(line, max(open_idx + 1, 0))
-                if "unfinished" in line or "<unfinished" in line or rerr:
-                    parse_fail.append(("unresolved-or-unfinished", line[:200]))
-                    continue
-                if rc == 0:
-                    kind = (
-                        "unparsed-success-execveat"
-                        if "execveat" in line
-                        else "unparsed-success-execve"
-                    )
-                    parse_fail.append((kind, line[:200]))
-                    continue
-                # Failed unparsed attempts are ignored only when clearly non-success;
-                # truncated git attempts remain fatal.
-                if "git" in line or "python" in line or "check.sh" in line:
-                    if rc is not None and rc != 0:
-                        if re.search(r'execve(at)?\([^)]*"[^"]*git"', line) and "..." in line:
-                            parse_fail.append(("truncated-or-unparsed", line[:200]))
-                        continue
-                    parse_fail.append(("unparsed-exec", line[:200]))
+            parse_fail.append(("unresolved-exec", line[:200]))
             continue
         try:
             path = decode_cstr(m.group("path"))
@@ -255,12 +230,7 @@ def evaluate_trace(
             continue
         args, argv_end, err = parse_argv_list(line, m.start("argv"))
         if err:
-            rc_any, _ = parse_result_outside_quotes(line, m.end())
-            if rc_any == 0:
-                parse_fail.append(("successful-record-with-argv-parse-failure", line[:200]))
-                continue
-            if err == "truncated argv token" or "git" in path or path.endswith("/git"):
-                parse_fail.append((err, line[:200]))
+            parse_fail.append((err, line[:200]))
             continue
         rc, rerr = parse_result_outside_quotes(line, argv_end)
         if rerr:
@@ -307,10 +277,17 @@ def evaluate_trace(
                 if not argv0_identifies(args, bin_real):
                     unexpected.append(("agents-check-argv0", path, rc, args[:3]))
                     continue
+                if args[1:] != ["--engine", "native", "--self-test"]:
+                    unexpected.append(("agents-check-argv", path, rc, args))
+                    continue
+                native_launches += 1
+                if native_launches > 1:
+                    unexpected.append(("extra-agents-check-launch", path, rc, args))
                 continue
             unexpected.append(("unauthorized-success", path, rc, args[:3]))
 
-    _ = require_coverage
+    if require_coverage and native_launches != 1:
+        parse_fail.append(("missing-native-launch", native_launches))
     return parse_fail, unexpected, seen, failed_path_lookups
 
 
