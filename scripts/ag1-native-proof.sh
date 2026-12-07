@@ -148,17 +148,17 @@ fi
 echo "pass PATH: native self-test with no python3 on PATH (git allowed)"
 
 # R3-02: table-driven synthetic traces against the production classifier.
-synth_dir="$(mktemp -d)"
+synth_dir="$(mktemp -d "$proof_path/synthetic.XXXXXX")"
 export AG1_PROOF_LIB_DIR="$root/scripts"
 python3 - "$git_real" "$bin_real" "$root" "$synth_dir" <<'SYN'
-import os, sys, tempfile
+import os, sys
 sys.path.insert(0, os.environ["AG1_PROOF_LIB_DIR"])
 from ag1_native_proof_lib import evaluate_trace
 
 git_real, bin_real, agents_root, synth_dir = sys.argv[1:5]
-TEMP_ROOT = os.path.realpath(os.environ.get("TMPDIR") or tempfile.gettempdir())
+TEMP_ROOT = os.path.realpath(synth_dir)
 FIX = os.path.join(TEMP_ROOT, "agents-check-selftest-synthroot")
-os.makedirs(FIX, exist_ok=True)
+os.mkdir(FIX)
 probe_ok = agents_root
 
 def check(body: str):

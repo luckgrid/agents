@@ -508,14 +508,13 @@ fn leader_exited_unreaped(pid: u32) -> std::io::Result<bool> {
     }
 }
 
-/// Kill the owned group and direct child, then reap under a bound (no
-/// unbounded `wait`). Err means ownership could not be confirmed released.
+/// Signal the group only while its leader is owned, then reap within the bound.
+/// Err means ownership could not be confirmed released.
 fn kill_and_reap_bounded(
     child: &mut std::process::Child,
     bound: std::time::Duration,
 ) -> Result<std::process::ExitStatus, String> {
     let ownership = kill_owned_group(child);
-    let _ = child.kill();
     match reap_bounded(child, bound) {
         Ok(s) => {
             ownership?;
@@ -551,58 +550,6 @@ fn reap_bounded(
 }
 
 const REAP_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
-
-#[cfg(test)]
-mod reader_hold_gate {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
-    use std::time::{Duration, Instant};
-
-    struct Hold {
-        done_set: Arc<AtomicBool>,
-        release: Arc<AtomicBool>,
-    }
-
-    static GATE: Mutex<Option<Hold>> = Mutex::new(None);
-
-    /// Install a one-shot hold: after a reader stores `done`, it blocks until released.
-    pub fn install() -> (Arc<AtomicBool>, Arc<AtomicBool>) {
-        let done_set = Arc::new(AtomicBool::new(false));
-        let release = Arc::new(AtomicBool::new(false));
-        *GATE.lock().expect("hold gate") = Some(Hold {
-            done_set: Arc::clone(&done_set),
-            release: Arc::clone(&release),
-        });
-        (done_set, release)
-    }
-
-    pub fn clear() {
-        *GATE.lock().expect("hold gate") = None;
-    }
-
-    pub fn after_done() {
-        let hold = {
-            let mut g = GATE.lock().expect("hold gate");
-            g.take()
-        };
-        let Some(hold) = hold else {
-            return;
-        };
-        hold.done_set.store(true, Ordering::SeqCst);
-        let start = Instant::now();
-        while !hold.release.load(Ordering::SeqCst) {
-            if start.elapsed() > Duration::from_secs(30) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-}
-
-#[cfg(test)]
-fn reader_hold_after_done_for_test() {
-    reader_hold_gate::after_done();
-}
 
 /// Per-stream capture budget (R3-01b). Derived from permitted Git ops in
 /// `scripts/check.sh` (rev-parse / ls-files / fixture init+add under 60s):
@@ -645,7 +592,6 @@ pub fn active_pipe_readers() -> usize {
 /// closes its pipe FD on exit (no shared OnceFd / cross-thread close).
 struct PipeReader {
     cancel: Arc<AtomicBool>,
-    done: Arc<AtomicBool>,
     /// Set when this reader ends with CaptureErr::Io (overflow, poll, etc.).
     io_failed: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
@@ -654,10 +600,6 @@ struct PipeReader {
 impl PipeReader {
     fn cancel(&self) {
         self.cancel.store(true, Ordering::SeqCst);
-    }
-
-    fn finished(&self) -> bool {
-        self.done.load(Ordering::SeqCst)
     }
 
     fn io_failed(&self) -> bool {
@@ -691,10 +633,8 @@ where
 
     let fd = pipe.as_raw_fd();
     let cancel = Arc::new(AtomicBool::new(false));
-    let done = Arc::new(AtomicBool::new(false));
     let io_failed = Arc::new(AtomicBool::new(false));
     let cancel_reader = Arc::clone(&cancel);
-    let done_reader = Arc::clone(&done);
     let io_failed_reader = Arc::clone(&io_failed);
     let tx_fail = tx.clone();
     let handle = match std::thread::Builder::new().name(format!("pipe-{stream}")).spawn(move || {
@@ -763,106 +703,65 @@ where
         // Sole ownership: dropping `pipe` closes this read end.
         drop(pipe);
         ACTIVE_PIPE_READERS.fetch_sub(1, Ordering::SeqCst);
-        // done is the last signal before return; callers must not unbounded-join on it.
-        done_reader.store(true, Ordering::SeqCst);
-        #[cfg(test)]
-        reader_hold_after_done_for_test();
     }) {
         Ok(h) => Some(h),
         Err(e) => {
+            io_failed.store(true, Ordering::SeqCst);
             let _ = tx_fail.send(Err(CaptureErr::Io {
                 stream,
                 detail: format!("pipe reader thread spawn failed: {e}"),
             }));
-            done.store(true, Ordering::SeqCst);
             None
         }
     };
     PipeReader {
         cancel,
-        done,
         io_failed,
         handle,
     }
 }
 
-/// Join a reader handle without exceeding `deadline`.
-///
-/// Seeing `done` alone must not authorize an unbounded `JoinHandle::join`: the
-/// worker can still be scheduled between storing the flag and exiting. A timed
-/// rendezvous bounds the wait; on timeout the helper thread is detached and
-/// release is reported unconfirmed.
+/// A timed rendezvous confirms the reader joined, including thread teardown.
 fn join_handle_bounded(
     handle: std::thread::JoinHandle<()>,
     deadline: std::time::Instant,
-) -> Result<(), String> {
+) -> Result<(), &'static str> {
     use std::sync::mpsc;
-    use std::time::{Duration, Instant};
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = handle.join();
-        let _ = tx.send(());
-    });
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    // Always allow a positive slice so a zero remaining does not block forever.
-    let wait = if remaining.is_zero() {
-        Duration::from_millis(1)
-    } else {
-        remaining
-    };
-    match rx.recv_timeout(wait) {
-        Ok(()) => Ok(()),
-        Err(_) => Err("capture reader join exceeded bound".into()),
+    use std::time::Instant;
+
+    if Instant::now() >= deadline {
+        return Err("release unconfirmed");
     }
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .spawn(move || {
+            let _ = tx.send(handle.join().map_err(|_| "thread panicked"));
+        })
+        .map_err(|_| "release unconfirmed (could not start join helper)")?;
+    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|_| "release unconfirmed")?
 }
 
-/// Cancel both readers for this invocation and wait for *their* completion
-/// flags (not a process-global count alone) before returning.
-/// Returns Err when a reader must be detached past the join bound (release
-/// unconfirmed). Detached readers do not count as successful cleanup.
+/// Both readers share the same absolute cleanup deadline.
 fn cancel_and_await_readers(
     out: &mut PipeReader,
     err: &mut PipeReader,
     deadline: std::time::Instant,
 ) -> Result<(), String> {
-    use std::time::Duration;
     out.cancel();
     err.cancel();
-    while !(out.finished() && err.finished()) {
-        if std::time::Instant::now() >= deadline {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let mut detached = Vec::new();
-    // Never unbounded-join on `done` alone; always bound the join itself.
-    if let Some(h) = out.handle.take() {
-        if out.finished() {
-            if join_handle_bounded(h, deadline).is_err() {
-                detached.push("stdout");
+    let mut failures = Vec::new();
+    for (stream, reader) in [("stdout", out), ("stderr", err)] {
+        if let Some(handle) = reader.handle.take() {
+            if let Err(error) = join_handle_bounded(handle, deadline) {
+                failures.push(format!("{stream} {error}"));
             }
-        } else {
-            drop(h);
-            detached.push("stdout");
         }
     }
-    if let Some(h) = err.handle.take() {
-        if err.finished() {
-            if join_handle_bounded(h, deadline).is_err() {
-                detached.push("stderr");
-            }
-        } else {
-            drop(h);
-            detached.push("stderr");
-        }
-    }
-    if detached.is_empty() {
+    if failures.is_empty() {
         Ok(())
     } else {
-        Err(format!(
-            "capture reader release unconfirmed (detached: {})",
-            detached.join(",")
-        ))
+        Err(format!("capture reader cleanup: {}", failures.join(", ")))
     }
 }
 
@@ -1037,26 +936,21 @@ fn run_command_timeout_with_limit(
         }
         return Err(msg);
     }
-    // Bound success-path joins so a stuck reader cannot hang past REAP_BOUND.
-    // Do not JoinHandle::join based on `done` alone (same rule as cancel path).
-    let join_deadline = Instant::now() + REAP_BOUND;
-    while !(out_reader.finished() && err_reader.finished()) {
-        if Instant::now() >= join_deadline {
-            break;
+    let readers = cancel_and_await_readers(
+        &mut out_reader,
+        &mut err_reader,
+        Instant::now() + REAP_BOUND,
+    );
+    if let Some(e) = reap_err {
+        let mut msg = format!("git did not run: child ownership unconfirmed: {e}");
+        if let Err(rd) = readers {
+            msg = format!("{msg}; {rd}");
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        return Err(msg);
     }
-    let readers = cancel_and_await_readers(&mut out_reader, &mut err_reader, join_deadline);
-    if let Err(rd) = readers {
-        return Err(format!(
-            "git did not run: capture reader release unconfirmed on success path; {rd}"
-        ));
-    }
+    readers.map_err(|e| format!("git did not run: {e}"))?;
     let stdout = out_res.map_err(|e| e.into_message())?;
     let stderr = err_res.map_err(|e| e.into_message())?;
-    if let Some(e) = reap_err {
-        return Err(format!("git did not run: child ownership unconfirmed: {e}"));
-    }
     let status = status.ok_or_else(|| "git did not run: missing exit status".to_string())?;
     Ok(std::process::Output {
         status,
@@ -1278,92 +1172,42 @@ mod git_launch_tests {
 
 #[cfg(test)]
 mod reader_join_bound_tests {
-    use super::{
-        cancel_and_await_readers, join_handle_bounded, reader_hold_gate, PipeReader, ACTIVE_PIPE_READERS,
-    };
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
+    use super::{cancel_and_await_readers, PipeReader};
+    use std::sync::{atomic::AtomicBool, mpsc, Arc};
     use std::time::{Duration, Instant};
 
     #[test]
-    fn join_after_done_flag_stays_within_deadline() {
-        // Reader sets done then stalls before exit; join must not block past deadline.
-        let done = Arc::new(AtomicBool::new(false));
-        let release = Arc::new(AtomicBool::new(false));
-        let done_t = Arc::clone(&done);
-        let release_t = Arc::clone(&release);
+    fn capture_result_does_not_allow_a_blocking_join() {
+        let (captured_tx, captured_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (exiting_tx, exiting_rx) = mpsc::channel();
         let handle = std::thread::spawn(move || {
-            done_t.store(true, Ordering::SeqCst);
-            while !release_t.load(Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            captured_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(3));
+            exiting_tx.send(()).unwrap();
         });
-        let wait_done = Instant::now() + Duration::from_secs(2);
-        while !done.load(Ordering::SeqCst) {
-            assert!(Instant::now() < wait_done, "done never set");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let start = Instant::now();
-        let deadline = start + Duration::from_millis(80);
-        let res = join_handle_bounded(handle, deadline);
-        let elapsed = start.elapsed();
-        assert!(res.is_err(), "expected join bound to fire while thread held");
-        assert!(
-            elapsed < Duration::from_millis(500),
-            "join exceeded local bound: {elapsed:?}"
-        );
-        release.store(true, Ordering::SeqCst);
-        // Give the helper join-thread a moment to finish after release.
-        std::thread::sleep(Duration::from_millis(50));
-    }
+        captured_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
-    #[test]
-    fn cancel_and_await_does_not_unbounded_join_after_done() {
-        reader_hold_gate::clear();
-        let (done_set, release) = reader_hold_gate::install();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let done = Arc::new(AtomicBool::new(false));
-        let io_failed = Arc::new(AtomicBool::new(false));
-        let cancel_t = Arc::clone(&cancel);
-        let done_t = Arc::clone(&done);
-        let handle = std::thread::spawn(move || {
-            ACTIVE_PIPE_READERS.fetch_add(1, Ordering::SeqCst);
-            // Simulate capture completing then holding after done (production order).
-            let _ = cancel_t.load(Ordering::SeqCst);
-            ACTIVE_PIPE_READERS.fetch_sub(1, Ordering::SeqCst);
-            done_t.store(true, Ordering::SeqCst);
-            reader_hold_gate::after_done();
-        });
-        let wait_done = Instant::now() + Duration::from_secs(2);
-        while !done_set.load(Ordering::SeqCst) && !done.load(Ordering::SeqCst) {
-            assert!(Instant::now() < wait_done, "reader never reached done hold");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        // Ensure PipeReader.done matches the worker flag.
-        // The worker stores into `done` then enter hold via install()'s one-shot gate.
-        let mut out = PipeReader {
-            cancel: Arc::clone(&cancel),
-            done: Arc::clone(&done),
-            io_failed,
-            handle: Some(handle),
-        };
-        let mut err = PipeReader {
+        let reader = |handle| PipeReader {
             cancel: Arc::new(AtomicBool::new(false)),
-            done: Arc::new(AtomicBool::new(true)),
             io_failed: Arc::new(AtomicBool::new(false)),
-            handle: None,
+            handle,
         };
-        let start = Instant::now();
-        let deadline = start + Duration::from_millis(100);
-        let res = cancel_and_await_readers(&mut out, &mut err, deadline);
-        let elapsed = start.elapsed();
-        assert!(res.is_err(), "expected unconfirmed release while held after done");
-        assert!(
-            elapsed < Duration::from_millis(500),
-            "cancel_and_await blocked past bound: {elapsed:?}"
+        let mut out = reader(Some(handle));
+        let mut err = reader(None);
+        let result = cancel_and_await_readers(
+            &mut out,
+            &mut err,
+            Instant::now() + Duration::from_millis(80),
         );
-        release.store(true, Ordering::SeqCst);
-        reader_hold_gate::clear();
-        std::thread::sleep(Duration::from_millis(50));
+        // Determine whether cleanup returned before the reader's watchdog.
+        let released = release_tx.send(()).is_ok();
+        exiting_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        assert!(released, "cleanup blocked until the reader exited");
+        assert_eq!(
+            result.unwrap_err(),
+            "capture reader cleanup: stdout release unconfirmed"
+        );
     }
 }
