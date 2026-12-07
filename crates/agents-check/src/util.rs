@@ -499,6 +499,20 @@ fn reap_bounded(
 
 const REAP_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Test seam: peek for an exited-but-unreaped child (see `leader_exited_unreaped`).
+#[doc(hidden)]
+pub fn leader_exited_unreaped_for_test(pid: u32) -> std::io::Result<bool> {
+    leader_exited_unreaped(pid)
+}
+
+/// Test seam: bounded reap with the production bound.
+#[doc(hidden)]
+pub fn reap_bounded_for_test(
+    child: &mut std::process::Child,
+) -> Result<std::process::ExitStatus, String> {
+    reap_bounded(child, REAP_BOUND)
+}
+
 fn git_timeout_limit() -> std::time::Duration {
     std::time::Duration::from_secs(60)
 }
@@ -994,45 +1008,5 @@ mod git_launch_tests {
                 h.join().expect("join");
             }
         }
-    }
-
-    #[test]
-    fn waitid_peek_leaves_child_unreaped_and_pid_matches() {
-        use super::{leader_exited_unreaped, reap_bounded, REAP_BOUND};
-        let mut child = std::process::Command::new("sh")
-            .args(["-c", "exit 3"])
-            .spawn()
-            .expect("spawn sh");
-        let pid = child.id();
-        let start = std::time::Instant::now();
-        while !leader_exited_unreaped(pid).expect("waitid") {
-            assert!(start.elapsed() < std::time::Duration::from_secs(5), "no exit");
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        assert!(leader_exited_unreaped(pid).expect("second peek"), "still a zombie");
-        let status = reap_bounded(&mut child, REAP_BOUND).expect("reap");
-        assert_eq!(status.code(), Some(3));
-        assert!(leader_exited_unreaped(pid).is_err(), "reaped: peek must error");
-    }
-
-    #[test]
-    fn group_is_killed_while_leader_unreaped_and_no_post_reap_signal_exists() {
-        // Leader exits at once while a group descendant holds the pipes.
-        let mut cmd = std::process::Command::new("sh");
-        cmd.args(["-c", "sleep 30 & echo $! >&2; exit 0"]);
-        let start = std::time::Instant::now();
-        let out = super::run_command_timeout_for_test(cmd, std::time::Duration::from_secs(10))
-            .expect("descendant must be killed so capture completes");
-        assert!(start.elapsed() < std::time::Duration::from_secs(5));
-        let pid: i32 = String::from_utf8_lossy(&out.stderr).trim().parse().expect("pid");
-        let t0 = std::time::Instant::now();
-        while std::path::Path::new(&format!("/proc/{pid}")).exists() {
-            assert!(t0.elapsed() < std::time::Duration::from_secs(3), "descendant alive");
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        // Structural guard: the post-reap signalling helper must stay gone.
-        let src = include_str!("util.rs");
-        let needle = ["kill_reaped", "_group"].concat();
-        assert_eq!(src.matches(&needle).count(), 0);
     }
 }

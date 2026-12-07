@@ -13,7 +13,10 @@
 //!   acknowledgement. Capture-path tests that touch the process-global reader
 //!   count are serialized.
 
-use agents_check::util::{active_pipe_readers, run_command_timeout_for_test};
+use agents_check::util::{
+    active_pipe_readers, leader_exited_unreaped_for_test, reap_bounded_for_test,
+    run_command_timeout_for_test,
+};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -2994,4 +2997,53 @@ fn negative_gate_failure_before_teardown_sees_live_writer() {
         seen_live && !proc_exists(known),
         "bypass marker: failure-before-teardown would see live writer {known}"
     );
+}
+
+#[test]
+fn waitid_peek_leaves_child_unreaped_and_pid_matches() {
+    let mut child = Command::new("sh")
+        .args(["-c", "exit 3"])
+        .spawn()
+        .expect("spawn sh");
+    let pid = child.id();
+    let start = Instant::now();
+    while !leader_exited_unreaped_for_test(pid).expect("waitid") {
+        assert!(start.elapsed() < Duration::from_secs(5), "no exit");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        leader_exited_unreaped_for_test(pid).expect("second peek"),
+        "still a zombie"
+    );
+    let status = reap_bounded_for_test(&mut child).expect("reap");
+    assert_eq!(status.code(), Some(3));
+    assert!(
+        leader_exited_unreaped_for_test(pid).is_err(),
+        "reaped: peek must error"
+    );
+}
+
+#[test]
+fn group_is_killed_while_leader_unreaped_and_no_post_reap_signal_exists() {
+    // Leader exits at once while a group descendant holds the pipes.
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", "sleep 30 & echo $! >&2; exit 0"]);
+    let start = Instant::now();
+    let out = run_command_timeout_for_test(cmd, Duration::from_secs(10))
+        .expect("descendant must be killed so capture completes");
+    assert!(start.elapsed() < Duration::from_secs(5));
+    let pid: i32 = String::from_utf8_lossy(&out.stderr)
+        .trim()
+        .parse()
+        .expect("pid");
+    let t0 = Instant::now();
+    while proc_exists(pid) {
+        assert!(t0.elapsed() < Duration::from_secs(3), "descendant alive");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Structural guard: the post-reap signalling helper must stay gone.
+    let src = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/util.rs"))
+        .expect("read util.rs");
+    let needle = ["kill_reaped", "_group"].concat();
+    assert_eq!(src.matches(&needle).count(), 0);
 }
