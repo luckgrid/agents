@@ -433,14 +433,45 @@ fn owned_pgid(pid: u32) -> Option<i32> {
     }
 }
 
-/// SIGKILL the process group led by `child` while `child` is still unreaped
-/// (never after a reap; there is no post-reap group signalling):
-/// the unreaped leader pins its PID, so the group id cannot belong to an
-/// unrelated process. Refuses ids that would signal self/everything.
-fn kill_owned_group(child: &std::process::Child) {
-    if let Some(pgid) = owned_pgid(child.id()) {
-        unsafe {
-            let _ = kill(-pgid, 9);
+/// SIGKILL the process group only with positive ownership evidence:
+/// - `child.id()` is a usable pgid (>1), and
+/// - `waitid(WNOWAIT)` still sees that pid (running or exited-unreaped).
+///
+/// ECHILD / other ownership loss: no signal; returns Err. Never signals a
+/// numeric group after the leader has been reaped (no post-reap helper).
+fn kill_owned_group(child: &std::process::Child) -> Result<(), String> {
+    let pid = child.id();
+    let Some(pgid) = owned_pgid(pid) else {
+        return Err(format!("refusing group signal: invalid owned pid {pid}"));
+    };
+    match leader_exited_unreaped(pid) {
+        Ok(_) => {
+            // Ok(true): zombie pins pgid. Ok(false): still running under Child.
+            let kr = unsafe { kill(-pgid, 9) };
+            if kr != 0 {
+                let err = std::io::Error::last_os_error();
+                // ESRCH: group already empty after unreaped confirm — still Ok
+                // only when waitid just saw the leader; otherwise report.
+                if err.raw_os_error() == Some(3) {
+                    // ESRCH
+                    Ok(())
+                } else {
+                    Err(format!("group SIGKILL failed for pgid {pgid}: {err}"))
+                }
+            } else {
+                Ok(())
+            }
+        }
+        Err(e) => {
+            let code = e.raw_os_error();
+            if code == Some(10) {
+                // ECHILD: no owned child remains; do not signal a recycled id.
+                Err("child ownership lost (ECHILD); refusing group signal".into())
+            } else if e.kind() == std::io::ErrorKind::Interrupted {
+                Err(format!("waitid interrupted while confirming ownership: {e}"))
+            } else {
+                Err(format!("waitid ownership check failed: {e}"))
+            }
         }
     }
 }
@@ -452,11 +483,21 @@ struct SigInfo([u8; 128]);
 /// its PID (and therefore its process group id) cannot be recycled yet.
 fn leader_exited_unreaped(pid: u32) -> std::io::Result<bool> {
     let mut si = SigInfo([0; 128]);
+    // Bound EINTR retries so ownership probes cannot spin past the caller's budget.
+    const EINTR_BOUND: u32 = 64;
+    let mut eintr = 0u32;
     loop {
         let rc = unsafe { waitid(P_PID, pid, si.0.as_mut_ptr(), WEXITED | WNOHANG | WNOWAIT) };
         if rc < 0 {
             let err = std::io::Error::last_os_error();
             if err.kind() == std::io::ErrorKind::Interrupted {
+                eintr += 1;
+                if eintr >= EINTR_BOUND {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        format!("waitid EINTR exceeded {EINTR_BOUND} retries"),
+                    ));
+                }
                 continue;
             }
             return Err(err);
@@ -473,9 +514,21 @@ fn kill_and_reap_bounded(
     child: &mut std::process::Child,
     bound: std::time::Duration,
 ) -> Result<std::process::ExitStatus, String> {
-    kill_owned_group(child);
+    let ownership = kill_owned_group(child);
     let _ = child.kill();
-    reap_bounded(child, bound)
+    match reap_bounded(child, bound) {
+        Ok(s) => {
+            ownership?;
+            Ok(s)
+        }
+        Err(e) => {
+            if let Err(o) = ownership {
+                Err(format!("{e}; {o}"))
+            } else {
+                Err(e)
+            }
+        }
+    }
 }
 
 fn reap_bounded(
@@ -499,6 +552,13 @@ fn reap_bounded(
 
 const REAP_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Per-stream capture budget (R3-01b). Derived from permitted Git ops in
+/// `scripts/check.sh` (rev-parse / ls-files / fixture init+add under 60s):
+/// outputs are path-scale or empty placeholders. 1 MiB/stream is far above
+/// those cases and still bounds runaway descendants. Overflow is explicit
+/// failure — truncated validation data is never accepted as success.
+pub const CAPTURE_MAX_BYTES: usize = 1_048_576;
+
 /// Test seam: peek for an exited-but-unreaped child (see `leader_exited_unreaped`).
 #[doc(hidden)]
 pub fn leader_exited_unreaped_for_test(pid: u32) -> std::io::Result<bool> {
@@ -514,6 +574,7 @@ pub fn reap_bounded_for_test(
 }
 
 fn git_timeout_limit() -> std::time::Duration {
+    // Parity with scripts/check.sh subprocess.run(..., timeout=60).
     std::time::Duration::from_secs(60)
 }
 
@@ -533,6 +594,8 @@ pub fn active_pipe_readers() -> usize {
 struct PipeReader {
     cancel: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
+    /// Set when this reader ends with CaptureErr::Io (overflow, poll, etc.).
+    io_failed: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -543,6 +606,10 @@ impl PipeReader {
 
     fn finished(&self) -> bool {
         self.done.load(Ordering::SeqCst)
+    }
+
+    fn io_failed(&self) -> bool {
+        self.io_failed.load(Ordering::SeqCst)
     }
 }
 
@@ -573,9 +640,12 @@ where
     let fd = pipe.as_raw_fd();
     let cancel = Arc::new(AtomicBool::new(false));
     let done = Arc::new(AtomicBool::new(false));
+    let io_failed = Arc::new(AtomicBool::new(false));
     let cancel_reader = Arc::clone(&cancel);
     let done_reader = Arc::clone(&done);
-    let handle = std::thread::spawn(move || {
+    let io_failed_reader = Arc::clone(&io_failed);
+    let tx_fail = tx.clone();
+    let handle = match std::thread::Builder::new().name(format!("pipe-{stream}")).spawn(move || {
         ACTIVE_PIPE_READERS.fetch_add(1, Ordering::SeqCst);
         let mut buf = Vec::new();
         let mut tmp = [0u8; 8192];
@@ -613,7 +683,17 @@ where
             }
             match pipe.read(&mut tmp) {
                 Ok(0) => break Ok(buf),
-                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                Ok(n) => {
+                    if buf.len().saturating_add(n) > CAPTURE_MAX_BYTES {
+                        break Err(CaptureErr::Io {
+                            stream,
+                            detail: format!(
+                                "capture overflow: exceeds {CAPTURE_MAX_BYTES} byte budget"
+                            ),
+                        });
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => continue,
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(e) => {
@@ -624,26 +704,42 @@ where
                 }
             }
         };
+        if matches!(&res, Err(CaptureErr::Io { .. })) {
+            io_failed_reader.store(true, Ordering::SeqCst);
+        }
         let _ = tx.send(res);
         // Sole ownership: dropping `pipe` closes this read end.
         drop(pipe);
         done_reader.store(true, Ordering::SeqCst);
         ACTIVE_PIPE_READERS.fetch_sub(1, Ordering::SeqCst);
-    });
+    }) {
+        Ok(h) => Some(h),
+        Err(e) => {
+            let _ = tx_fail.send(Err(CaptureErr::Io {
+                stream,
+                detail: format!("pipe reader thread spawn failed: {e}"),
+            }));
+            done.store(true, Ordering::SeqCst);
+            None
+        }
+    };
     PipeReader {
         cancel,
         done,
-        handle: Some(handle),
+        io_failed,
+        handle,
     }
 }
 
 /// Cancel both readers for this invocation and wait for *their* completion
 /// flags (not a process-global count alone) before returning.
+/// Returns Err when a reader must be detached past the join bound (release
+/// unconfirmed). Detached readers do not count as successful cleanup.
 fn cancel_and_await_readers(
     out: &mut PipeReader,
     err: &mut PipeReader,
     deadline: std::time::Instant,
-) {
+) -> Result<(), String> {
     use std::time::Duration;
     out.cancel();
     err.cancel();
@@ -653,14 +749,16 @@ fn cancel_and_await_readers(
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+    let mut detached = Vec::new();
     // Join only after done (or bound): never close FDs from this thread.
     if out.finished() {
         if let Some(h) = out.handle.take() {
             let _ = h.join();
         }
     } else if let Some(h) = out.handle.take() {
-        // Bound exceeded: detach rather than block forever.
+        // Bound exceeded: detach rather than block forever; report uncertainty.
         drop(h);
+        detached.push("stdout");
     }
     if err.finished() {
         if let Some(h) = err.handle.take() {
@@ -668,14 +766,30 @@ fn cancel_and_await_readers(
         }
     } else if let Some(h) = err.handle.take() {
         drop(h);
+        detached.push("stderr");
+    }
+    if detached.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "capture reader release unconfirmed (detached: {})",
+            detached.join(",")
+        ))
     }
 }
 
-/// Run `cmd` with a 60s deadline covering process wait **and** stdout/stderr
-/// capture; kill the process group and release capture readers on timeout or
-/// when a direct-child exit leaves descendant-held pipes open (AG-R8). Capture
-/// I/O errors propagate with typed priority over deadlines, including I/O
-/// observed during cleanup. Launch failures use [`git_did_not_run`].
+/// Run `cmd` under `limit` covering: clock start → spawn return → child
+/// execution → stdout/stderr capture → cancel/terminate → reap → reader
+/// completion (R3-01a). Cleanup after the primary deadline may use an
+/// additional explicit join bound (`REAP_BOUND`, 500ms reader join).
+///
+/// Platform limitation: Linux `fork`/`clone` inside `Command::spawn` is not
+/// asynchronously cancellable from this process; the deadline is armed
+/// *before* spawn and enforced immediately after spawn returns. A spawn that
+/// never returns is outside the admitted interruptible surface.
+///
+/// Capture I/O errors propagate with typed priority over deadlines, including
+/// I/O observed during cleanup. Launch failures use [`git_did_not_run`].
 fn run_command_timeout_with_limit(
     mut cmd: std::process::Command,
     limit: std::time::Duration,
@@ -697,27 +811,40 @@ fn run_command_timeout_with_limit(
             Ok(())
         });
     }
+    // Arm the contract before spawn (spawn return is inside the budget).
+    let deadline = Instant::now() + limit;
     let mut child = cmd.spawn().map_err(|e| git_did_not_run(&e))?;
+    if Instant::now() >= deadline {
+        return Err(match kill_and_reap_bounded(&mut child, REAP_BOUND) {
+            Ok(_) => git_timed_out(),
+            Err(e) => format!("{}; child ownership unconfirmed: {e}", git_timed_out()),
+        });
+    }
     let child_pid = child.id();
     let stdout = match child.stdout.take() {
         Some(p) => p,
         None => {
-            let _ = kill_and_reap_bounded(&mut child, REAP_BOUND);
-            return Err("git did not run: missing stdout pipe".into());
+            let msg = match kill_and_reap_bounded(&mut child, REAP_BOUND) {
+                Ok(_) => "git did not run: missing stdout pipe".into(),
+                Err(e) => format!("git did not run: missing stdout pipe; {e}"),
+            };
+            return Err(msg);
         }
     };
     let stderr = match child.stderr.take() {
         Some(p) => p,
         None => {
-            let _ = kill_and_reap_bounded(&mut child, REAP_BOUND);
-            return Err("git did not run: missing stderr pipe".into());
+            let msg = match kill_and_reap_bounded(&mut child, REAP_BOUND) {
+                Ok(_) => "git did not run: missing stderr pipe".into(),
+                Err(e) => format!("git did not run: missing stderr pipe; {e}"),
+            };
+            return Err(msg);
         }
     };
     let (tx_out, rx_out) = mpsc::channel::<PipeResult>();
     let (tx_err, rx_err) = mpsc::channel::<PipeResult>();
     let mut out_reader = spawn_pipe_reader(stdout, "stdout", tx_out);
     let mut err_reader = spawn_pipe_reader(stderr, "stderr", tx_err);
-    let deadline = Instant::now() + limit;
     let mut status: Option<ExitStatus> = None;
     let mut timed_out = false;
     let mut reap_err: Option<String> = None;
@@ -726,10 +853,25 @@ fn run_command_timeout_with_limit(
             Ok(true) => {
                 // Exited but unreaped: the zombie pins the pgid, so the group
                 // signal reaches only our group. Then reap immediately.
-                kill_owned_group(&child);
+                let observed_past_deadline = Instant::now() >= deadline;
+                if let Err(e) = kill_owned_group(&child) {
+                    reap_err = Some(e);
+                }
                 match reap_bounded(&mut child, REAP_BOUND) {
-                    Ok(s) => status = Some(s),
-                    Err(e) => reap_err = Some(e),
+                    Ok(s) => {
+                        if reap_err.is_none() && !observed_past_deadline {
+                            status = Some(s);
+                        }
+                    }
+                    Err(e) => {
+                        reap_err = Some(match reap_err.take() {
+                            None => e,
+                            Some(o) => format!("{e}; {o}"),
+                        });
+                    }
+                }
+                if observed_past_deadline {
+                    timed_out = true;
                 }
                 break;
             }
@@ -741,16 +883,34 @@ fn run_command_timeout_with_limit(
                     timed_out = true;
                     break;
                 }
+                // Capture Io (overflow, poll, etc.) while the leader still runs:
+                // kill the group immediately so the peer reader cannot stall on a
+                // write end held by the live child (R3 reader teardown).
+                if out_reader.io_failed() || err_reader.io_failed() {
+                    if let Err(e) = kill_and_reap_bounded(&mut child, REAP_BOUND) {
+                        reap_err = Some(e);
+                    }
+                    break;
+                }
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
             Err(e) => {
                 let reaped = kill_and_reap_bounded(&mut child, REAP_BOUND);
-                cancel_and_await_readers(&mut out_reader, &mut err_reader, deadline);
-                let _ = recv_until(&rx_out, deadline);
-                let _ = recv_until(&rx_err, deadline);
+                let readers = cancel_and_await_readers(&mut out_reader, &mut err_reader, deadline);
+                let out_cap = recv_until(&rx_out, deadline);
+                let err_cap = recv_until(&rx_err, deadline);
                 let mut msg = git_did_not_run(&e);
                 if let Err(re) = reaped {
                     msg = format!("{msg}; child ownership unconfirmed: {re}");
+                }
+                if let Err(rd) = readers {
+                    msg = format!("{msg}; {rd}");
+                }
+                if let Err(c) = out_cap {
+                    msg = format!("{msg}; {}", c.into_message());
+                }
+                if let Err(c) = err_cap {
+                    msg = format!("{msg}; {}", c.into_message());
                 }
                 return Err(msg);
             }
@@ -766,7 +926,7 @@ fn run_command_timeout_with_limit(
     let capture_incomplete = out_res.is_err() || err_res.is_err();
     if timed_out || capture_incomplete {
         let join_deadline = Instant::now() + std::time::Duration::from_millis(500);
-        cancel_and_await_readers(&mut out_reader, &mut err_reader, join_deadline);
+        let readers = cancel_and_await_readers(&mut out_reader, &mut err_reader, join_deadline);
         let out_failed = out_res.is_err();
         let err_failed = err_res.is_err();
         let _ = (out_res, err_res);
@@ -780,10 +940,30 @@ fn run_command_timeout_with_limit(
             timed_out,
             join_deadline,
         );
-        return Err(match reap_err {
+        let mut msg = match reap_err {
             None => diag,
             Some(e) => format!("{diag}; child ownership unconfirmed: {e}"),
-        });
+        };
+        if let Err(rd) = readers {
+            msg = format!("{msg}; {rd}");
+        }
+        return Err(msg);
+    }
+    // Bound success-path joins so a stuck reader cannot hang past REAP_BOUND.
+    let join_deadline = Instant::now() + REAP_BOUND;
+    while !(out_reader.finished() && err_reader.finished()) {
+        if Instant::now() >= join_deadline {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    if !(out_reader.finished() && err_reader.finished()) {
+        let readers = cancel_and_await_readers(&mut out_reader, &mut err_reader, Instant::now() + REAP_BOUND);
+        let mut msg = "git did not run: capture reader release unconfirmed on success path".to_string();
+        if let Err(rd) = readers {
+            msg = format!("{msg}; {rd}");
+        }
+        return Err(msg);
     }
     let _ = out_reader.handle.take().map(|h| h.join());
     let _ = err_reader.handle.take().map(|h| h.join());
