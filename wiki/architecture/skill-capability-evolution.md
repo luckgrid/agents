@@ -5,8 +5,8 @@ title: Portable skill capability architecture
 summary: "Owner-selected capability direction: conduct/workspace, multiple session archetypes including session-view, independent grill and collective Council, write/wiki profiles, narrow foundations, deterministic validation and environment-owned execution. Exact taxonomy, interfaces, packaging and migration remain proposed."
 status: proposed
 created: 2026-11-24
-updated: 2026-11-24
-related: [AS-ADR-0003, AS-ARCH-SKILL-SOURCES, AS-ARCH-GUEST-INSTALL, AS-ARCH-WORKSPACE-COORDINATION, AS-ARCH-INTEGRATION-DELIVERY, AS-REC-2026-11-24-SKILL-SYSTEM-PLANNING, AS-PROGRAM]
+updated: 2026-12-04
+related: [AS-ARCH-WRITING-SYSTEM, AS-ADR-0003, AS-ARCH-SKILL-SOURCES, AS-ARCH-GUEST-INSTALL, AS-ARCH-WORKSPACE-COORDINATION, AS-ARCH-INTEGRATION-DELIVERY, AS-REC-2026-11-24-SKILL-SYSTEM-PLANNING, AS-PROGRAM]
 ---
 
 # Portable skill capability architecture
@@ -110,6 +110,8 @@ Distinguish applying accepted rules, deciding routine scoped details, choosing r
 ## Knowledge, resources and deterministic tools
 
 Portable `write` owns prose methods; `wiki` owns structural and knowledge semantics. Reconcile the Writing System drafts, wiki-nest accepted adaptation, uWiki Build/product authority, implementation behavior and local wiki rules before changing structural semantics. A selected public profile cannot override authoritative local contracts or environment restrictions. uWiki and wiki-reader are optional integrations, not normative wiki authority.
+
+The [Writing System proposal](writing-system.md) refines contextual writing methods, independent brand profiles, technical expression and a future applied workspace. Generic P9 drafting may be scoped separately from structural evidence gates; the current wiki implementation and local authority remain intact. See the [December 4 record](../records/2026-12-04-writing-system.md) for preliminary source reconciliation.
 
 Explore canonical authoring resources (contracts, schemas, templates, profiles, examples) versus self-contained installed skill folders. Prove one resource shared by two real consumers; validate content/revision, missing-resource behavior and copy-folder installation. Do not assume repository-relative paths survive U16. Avoid symlink escape, network retrieval, extra installer or duplicated drifting templates. Use Markdown for methods, human-editable profiles and small machine receipts as appropriate. System/security and environment policy outrank accepted project rules, selected profile, public defaults and generic methods. No private preferences in public assets.
 
