@@ -19,6 +19,10 @@ def api(endpoint):
     return json.loads(subprocess.check_output(["gh", "api", endpoint], text=True))
 
 
+def unsafe_component(part):
+    return unicodedata.normalize("NFD", part).casefold() in ("", ".", "..", ".git")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path)
@@ -37,11 +41,18 @@ def main():
             parser.error("expected full lowercase Git SHA")
     prefixes = [args.root, *args.include]
     for path in prefixes:
-        if not path or any(p in ("", ".", "..", ".git") for p in path.split("/")) or "\\" in path:
+        if not path or any(unsafe_component(p) for p in path.split("/")) or "\\" in path:
             parser.error("unsafe selection")
     dest = args.destination.expanduser().absolute()
     if dest.exists() or dest.is_symlink() or not dest.parent.is_dir():
         parser.error("choose a fresh directory in existing private storage")
+    if ".." in dest.parts or dest.parent.resolve() != dest.parent:
+        parser.error("use the physical path to private storage")
+    for parent in dest.parents:
+        if (parent / ".git").exists() or (parent / ".git").is_symlink() or (
+            (parent / "HEAD").is_file() and (parent / "objects").is_dir()
+        ):
+            parser.error("choose private storage outside a Git repository")
     commit = api(f"repos/{args.repo}/git/commits/{args.revision}")
     if commit["sha"] != args.revision:
         raise SystemExit("STOP: commit mismatch")
@@ -64,7 +75,7 @@ def main():
     for entry in selected:
         path = entry["path"]
         parts = path.split("/")
-        if (any(p in ("", ".", "..", ".git") for p in parts)
+        if (any(unsafe_component(p) for p in parts)
                 or "\\" in path
                 or entry["type"] != "blob" or entry["mode"] not in ("100644", "100755")):
             raise SystemExit(f"STOP: unsafe or nonregular path {path!r}")
@@ -86,7 +97,8 @@ def main():
             raise SystemExit("STOP: unexpected blob encoding")
         data = base64.b64decode("".join(blob["content"].split()), validate=True)
         git_sha = hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
-        if git_sha != entry["sha"] or blob["sha"] != git_sha or len(data) != entry["size"]:
+        if not (git_sha == entry["sha"] == blob["sha"]
+                and len(data) == entry["size"] == blob.get("size")):
             raise SystemExit(f'STOP: blob mismatch: {entry["path"]}')
         target = dest / "source" / PurePosixPath(entry["path"])
         target.parent.mkdir(parents=True, exist_ok=True)
