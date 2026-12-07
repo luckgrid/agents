@@ -12,6 +12,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
+import unicodedata
 
 
 def api(endpoint):
@@ -57,14 +58,24 @@ def main():
                 and any(matches(e["path"], p) for p in prefixes)]
     if any(not any(matches(e["path"], p) for e in selected) for p in prefixes):
         raise SystemExit("STOP: empty or missing selection")
-    seen = set()
+    # Reject aliases at every path prefix, including file/directory collisions.
+    # NFD plus casefold is deliberately conservative for macOS owner storage.
+    seen = {}
     for entry in selected:
         path = entry["path"]
-        if (any(p in ("", ".", "..", ".git") for p in path.split("/"))
-                or "\\" in path or path.casefold() in seen
+        parts = path.split("/")
+        if (any(p in ("", ".", "..", ".git") for p in parts)
+                or "\\" in path
                 or entry["type"] != "blob" or entry["mode"] not in ("100644", "100755")):
-            raise SystemExit(f"STOP: unsafe, colliding or nonregular path {path!r}")
-        seen.add(path.casefold())
+            raise SystemExit(f"STOP: unsafe or nonregular path {path!r}")
+        for index in range(1, len(parts) + 1):
+            prefix = "/".join(parts[:index])
+            kind = "file" if index == len(parts) else "directory"
+            key = unicodedata.normalize("NFD", unicodedata.normalize("NFD", prefix).casefold())
+            previous = seen.get(key)
+            if previous is not None and (previous != (prefix, kind) or kind == "file"):
+                raise SystemExit(f"STOP: colliding path prefix {prefix!r}")
+            seen[key] = (prefix, kind)
     dest.mkdir(mode=0o700)
     marker = dest / "INCOMPLETE"
     marker.write_text("Do not admit unless VERIFIED.json exists and this marker is absent.\n")
