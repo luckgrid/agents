@@ -380,6 +380,7 @@ extern "C" {
     fn kill(pid: Pid, sig: i32) -> i32;
     fn poll(fds: *mut PollFd, nfds: LibcNfdsT, timeout: i32) -> i32;
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    fn waitid(idtype: i32, id: u32, infop: *mut u8, options: i32) -> i32;
 }
 type Pid = i32;
 type LibcNfdsT = usize;
@@ -391,26 +392,125 @@ struct PollFd {
     revents: i16,
 }
 
+// Hand-declared ABI values are only proven for these Linux targets (aarch64
+// and x86_64 share the asm-generic fcntl/wait values); the unit tests below
+// re-verify them against the running kernel. Any other target must not build
+// with guessed constants.
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+)))]
+compile_error!("agents-check util ABI constants are verified for linux aarch64/x86_64 only");
+
 const POLLIN: i16 = 0x1;
 const POLLERR: i16 = 0x8;
 const POLLHUP: i16 = 0x10;
 const F_GETFL: i32 = 3;
 const F_SETFL: i32 = 4;
 const O_NONBLOCK: i32 = 0x800;
+const P_PID: i32 = 1;
+const WNOHANG: i32 = 1;
+const WEXITED: i32 = 4;
+const WNOWAIT: i32 = 0x0100_0000;
+/// Byte offset of `si_pid` in Linux 64-bit `siginfo_t` for SIGCHLD.
+const SI_PID_OFFSET: usize = 16;
 
-unsafe fn libc_fcntl(fd: i32, cmd: i32, arg: i32) -> i32 {
-    fcntl(fd, cmd, arg)
-}
-
-unsafe fn libc_fcntl_get(fd: i32, cmd: i32) -> i32 {
-    fcntl(fd, cmd)
-}
-
-fn kill_process_group(child_pid: u32) {
-    let pgid = child_pid as i32;
+/// Put `fd` in nonblocking mode; any failure is returned, never ignored.
+fn set_nonblocking(fd: i32) -> std::io::Result<()> {
     unsafe {
-        let _ = kill(-pgid, 9); // SIGKILL process group
+        let flags = fcntl(fd, F_GETFL);
+        if flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
     }
+    Ok(())
+}
+
+fn owned_pgid(pid: u32) -> Option<i32> {
+    match i32::try_from(pid) {
+        Ok(p) if p > 1 => Some(p),
+        _ => None,
+    }
+}
+
+/// SIGKILL the process group led by `child` while `child` is still unreaped
+/// (never after a reap; there is no post-reap group signalling):
+/// the unreaped leader pins its PID, so the group id cannot belong to an
+/// unrelated process. Refuses ids that would signal self/everything.
+fn kill_owned_group(child: &std::process::Child) {
+    if let Some(pgid) = owned_pgid(child.id()) {
+        unsafe {
+            let _ = kill(-pgid, 9);
+        }
+    }
+}
+
+#[repr(C, align(8))]
+struct SigInfo([u8; 128]);
+
+/// True once the direct child has exited but is still unreaped (WNOWAIT), so
+/// its PID (and therefore its process group id) cannot be recycled yet.
+fn leader_exited_unreaped(pid: u32) -> std::io::Result<bool> {
+    let mut si = SigInfo([0; 128]);
+    loop {
+        let rc = unsafe { waitid(P_PID, pid, si.0.as_mut_ptr(), WEXITED | WNOHANG | WNOWAIT) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        let mut raw = [0u8; 4];
+        raw.copy_from_slice(&si.0[SI_PID_OFFSET..SI_PID_OFFSET + 4]);
+        return Ok(i32::from_ne_bytes(raw) == pid as i32);
+    }
+}
+
+/// Kill the owned group and direct child, then reap under a bound (no
+/// unbounded `wait`). Err means ownership could not be confirmed released.
+fn kill_and_reap_bounded(
+    child: &mut std::process::Child,
+    bound: std::time::Duration,
+) -> Result<std::process::ExitStatus, String> {
+    kill_owned_group(child);
+    let _ = child.kill();
+    reap_bounded(child, bound)
+}
+
+fn reap_bounded(
+    child: &mut std::process::Child,
+    bound: std::time::Duration,
+) -> Result<std::process::ExitStatus, String> {
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(s)) => return Ok(s),
+            Ok(None) => {
+                if start.elapsed() >= bound {
+                    return Err(format!("child not reaped within {bound:?}"));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(e) => return Err(format!("try_wait: {e}")),
+        }
+    }
+}
+
+const REAP_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Test seam: peek for an exited-but-unreaped child (see `leader_exited_unreaped`).
+#[doc(hidden)]
+pub fn leader_exited_unreaped_for_test(pid: u32) -> std::io::Result<bool> {
+    leader_exited_unreaped(pid)
+}
+
+/// Test seam: bounded reap with the production bound.
+#[doc(hidden)]
+pub fn reap_bounded_for_test(
+    child: &mut std::process::Child,
+) -> Result<std::process::ExitStatus, String> {
+    reap_bounded(child, REAP_BOUND)
 }
 
 fn git_timeout_limit() -> std::time::Duration {
@@ -447,9 +547,23 @@ impl PipeReader {
 }
 
 fn spawn_pipe_reader<R>(
+    pipe: R,
+    stream: &'static str,
+    tx: std::sync::mpsc::Sender<PipeResult>,
+) -> PipeReader
+where
+    R: std::io::Read + std::os::fd::AsRawFd + Send + 'static,
+{
+    // Never enter the cancellation loop with a possibly blocking pipe.
+    let nonblocking = set_nonblocking(pipe.as_raw_fd());
+    spawn_pipe_reader_checked(pipe, stream, tx, nonblocking)
+}
+
+fn spawn_pipe_reader_checked<R>(
     mut pipe: R,
     stream: &'static str,
     tx: std::sync::mpsc::Sender<PipeResult>,
+    nonblocking: std::io::Result<()>,
 ) -> PipeReader
 where
     R: std::io::Read + std::os::fd::AsRawFd + Send + 'static,
@@ -457,12 +571,6 @@ where
     use std::io::ErrorKind;
 
     let fd = pipe.as_raw_fd();
-    unsafe {
-        let flags = libc_fcntl_get(fd, F_GETFL);
-        if flags >= 0 {
-            let _ = libc_fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-        }
-    }
     let cancel = Arc::new(AtomicBool::new(false));
     let done = Arc::new(AtomicBool::new(false));
     let cancel_reader = Arc::clone(&cancel);
@@ -472,6 +580,12 @@ where
         let mut buf = Vec::new();
         let mut tmp = [0u8; 8192];
         let res = loop {
+            if let Err(ref error) = nonblocking {
+                break Err(CaptureErr::Io {
+                    stream,
+                    detail: format!("set nonblocking pipe: {error}"),
+                });
+            }
             if cancel_reader.load(Ordering::SeqCst) {
                 break Err(CaptureErr::Incomplete);
             }
@@ -588,18 +702,14 @@ fn run_command_timeout_with_limit(
     let stdout = match child.stdout.take() {
         Some(p) => p,
         None => {
-            kill_process_group(child_pid);
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = kill_and_reap_bounded(&mut child, REAP_BOUND);
             return Err("git did not run: missing stdout pipe".into());
         }
     };
     let stderr = match child.stderr.take() {
         Some(p) => p,
         None => {
-            kill_process_group(child_pid);
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = kill_and_reap_bounded(&mut child, REAP_BOUND);
             return Err("git did not run: missing stderr pipe".into());
         }
     };
@@ -610,30 +720,39 @@ fn run_command_timeout_with_limit(
     let deadline = Instant::now() + limit;
     let mut status: Option<ExitStatus> = None;
     let mut timed_out = false;
+    let mut reap_err: Option<String> = None;
     loop {
-        match child.try_wait() {
-            Ok(Some(s)) => {
-                status = Some(s);
+        match leader_exited_unreaped(child_pid) {
+            Ok(true) => {
+                // Exited but unreaped: the zombie pins the pgid, so the group
+                // signal reaches only our group. Then reap immediately.
+                kill_owned_group(&child);
+                match reap_bounded(&mut child, REAP_BOUND) {
+                    Ok(s) => status = Some(s),
+                    Err(e) => reap_err = Some(e),
+                }
                 break;
             }
-            Ok(None) => {
+            Ok(false) => {
                 if Instant::now() >= deadline {
-                    kill_process_group(child_pid);
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    if let Err(e) = kill_and_reap_bounded(&mut child, REAP_BOUND) {
+                        reap_err = Some(e);
+                    }
                     timed_out = true;
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
             Err(e) => {
-                kill_process_group(child_pid);
-                let _ = child.kill();
-                let _ = child.wait();
+                let reaped = kill_and_reap_bounded(&mut child, REAP_BOUND);
                 cancel_and_await_readers(&mut out_reader, &mut err_reader, deadline);
                 let _ = recv_until(&rx_out, deadline);
                 let _ = recv_until(&rx_err, deadline);
-                return Err(git_did_not_run(&e));
+                let mut msg = git_did_not_run(&e);
+                if let Err(re) = reaped {
+                    msg = format!("{msg}; child ownership unconfirmed: {re}");
+                }
+                return Err(msg);
             }
         }
     }
@@ -646,13 +765,12 @@ fn run_command_timeout_with_limit(
     let first_err_err = err_res.as_ref().err().cloned();
     let capture_incomplete = out_res.is_err() || err_res.is_err();
     if timed_out || capture_incomplete {
-        kill_process_group(child_pid);
         let join_deadline = Instant::now() + std::time::Duration::from_millis(500);
         cancel_and_await_readers(&mut out_reader, &mut err_reader, join_deadline);
         let out_failed = out_res.is_err();
         let err_failed = err_res.is_err();
         let _ = (out_res, err_res);
-        return Err(drain_and_finalize_capture_errors(
+        let diag = drain_and_finalize_capture_errors(
             &rx_out,
             &rx_err,
             first_out_err,
@@ -661,12 +779,19 @@ fn run_command_timeout_with_limit(
             err_failed,
             timed_out,
             join_deadline,
-        ));
+        );
+        return Err(match reap_err {
+            None => diag,
+            Some(e) => format!("{diag}; child ownership unconfirmed: {e}"),
+        });
     }
     let _ = out_reader.handle.take().map(|h| h.join());
     let _ = err_reader.handle.take().map(|h| h.join());
     let stdout = out_res.map_err(|e| e.into_message())?;
     let stderr = err_res.map_err(|e| e.into_message())?;
+    if let Some(e) = reap_err {
+        return Err(format!("git did not run: child ownership unconfirmed: {e}"));
+    }
     let status = status.ok_or_else(|| "git did not run: missing exit status".to_string())?;
     Ok(std::process::Output {
         status,
@@ -809,5 +934,79 @@ mod git_launch_tests {
                 || msg.contains("stderr capture failed"),
             "deadline must not win over late stderr I/O, got {msg}"
         );
+    }
+
+    #[test]
+    fn nonblocking_flag_matches_kernel_abi() {
+        use super::{set_nonblocking, O_NONBLOCK};
+        use std::os::fd::AsRawFd;
+        let (r, _w) = std::io::pipe().expect("pipe");
+        let fd = r.as_raw_fd();
+        let before = fdinfo_flags(fd);
+        assert_eq!(before & O_NONBLOCK as u32, 0, "fresh pipe must block");
+        set_nonblocking(fd).expect("set nonblocking");
+        // /proc reports the kernel's own flag word (octal); the hardcoded
+        // constant must be exactly the bit the kernel set.
+        let after = fdinfo_flags(fd);
+        assert_eq!(after, before | O_NONBLOCK as u32, "{before:o} -> {after:o}");
+    }
+
+    fn fdinfo_flags(fd: i32) -> u32 {
+        let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).expect("fdinfo");
+        let line = info.lines().find(|l| l.starts_with("flags:")).expect("flags");
+        u32::from_str_radix(line["flags:".len()..].trim(), 8).expect("octal flags")
+    }
+
+    #[test]
+    fn set_nonblocking_fails_on_invalid_fd() {
+        assert!(super::set_nonblocking(-1).is_err());
+    }
+
+    struct NeverRead {
+        fd: i32,
+        read_called: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl std::io::Read for NeverRead {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            self.read_called.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(0)
+        }
+    }
+    impl std::os::fd::AsRawFd for NeverRead {
+        fn as_raw_fd(&self) -> i32 {
+            self.fd
+        }
+    }
+
+    #[test]
+    fn nonblocking_setup_failure_never_enters_read_loop_as_success() {
+        use super::{spawn_pipe_reader, spawn_pipe_reader_checked, CaptureErr};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{mpsc, Arc};
+        for use_real_setup in [false, true] {
+            let called = Arc::new(AtomicBool::new(false));
+            let pipe = NeverRead { fd: -1, read_called: Arc::clone(&called) };
+            let (tx, rx) = mpsc::channel();
+            let reader = if use_real_setup {
+                spawn_pipe_reader(pipe, "stdout", tx)
+            } else {
+                let injected = Err(std::io::Error::from_raw_os_error(9));
+                spawn_pipe_reader_checked(pipe, "stdout", tx, injected)
+            };
+            // Blocking recv: the reader always sends exactly one result.
+            let res = rx.recv().expect("reader result");
+            match res {
+                Err(CaptureErr::Io { stream, detail }) => {
+                    assert_eq!(stream, "stdout");
+                    assert!(detail.contains("set nonblocking pipe"), "{detail}");
+                }
+                other => panic!("setup failure must be Io error, got {other:?}"),
+            }
+            assert!(!called.load(Ordering::SeqCst), "read loop was entered");
+            let mut reader = reader;
+            if let Some(h) = reader.handle.take() {
+                h.join().expect("join");
+            }
+        }
     }
 }
