@@ -5,7 +5,7 @@ title: Roadmap
 summary: "The refactor to fully custom skill modules (owner, 2026-11-12): M0 removes the linked upstream skills, the herdr copy and every dependency around them, and sets the module layout, with a companion in Workstation that replaces the skills CLI with a copy installer; then workbench (in Workstation), council, orchestration, wiki, workspace, grill, design-system, a site-system project skill in that repository, frugal and triage, each written in Luckgrid's own words from a reference list of reviewed skills, in three tiers whose rules only tighten downward, every skill named `<namespace>` or `<namespace>-<name>` from one registry. Seventh round (2026-11-16): M10 workspace first before M2, expanded to herdr-backed management skills, first pin after those skills merge. The earlier items P1 to P3 are folded into the modules."
 status: active
 created: 2026-11-12
-updated: 2026-12-04  # P8–P10 writing capability refinement
+updated: 2026-12-08  # M8 frugal built ahead of M6
 related: [AS-ARCH-WRITING-SYSTEM, AS-ADR-0003, AS-ARCH-SKILL-CAPABILITY-EVOLUTION, AS-REC-2026-11-24-SKILL-SYSTEM-PLANNING, AS-ARCH-WORKSPACE-COORDINATION, AS-REC-2026-11-16-WORKSPACE-SKILLS, AS-REC-2026-11-16-WORKSPACE-SESSION, AS-REC-2026-11-14-MODULAR-REWRITE, AS-ADR-0001, AS-ARCH-AGENTS-WORKSPACE, AS-STATE, AS-RES-SKILL-REFERENCES, AS-REC-2026-11-12-SKILL-MODULES, GW-ADR-0014, GW-ARCH-WORKBENCH-AGENT-WORKFLOWS, AS-ARCH-SKILL-SOURCES, AS-ARCH-GUEST-INSTALL]
 ---
 
@@ -104,7 +104,7 @@ Module numbers are IDs and don't change; the build order is:
 5. **M2 `council`**: with Workbench's own `workbench` skill ([M1](#m1-workbench), now in Workstation), what Workbench's F1 needs. **AG1** follows M2 and can run alongside what comes next ([agents items](#agents-monorepo-owner-2026-11-12)).
 6. **M3 `orchestration`**, **M4 `wiki`**, **M5 `grill`**. After M3, `workspace-*` names `orchestration` for backend steps and keeps a fallback line.
 7. **M6 `design-system`**; M7 then points to it instead of carrying its rules.
-8. **M8 `frugal`**, **M9 `triage`**.
+8. **M8 `frugal`**, **M9 `triage`**. The owner moved M8 ahead of M6 in the 2026-12-08 planning phase (token economy first, TH-04): `frugal` is on source.
 
 ## Skill capability evolution (owner, 2026-11-24)
 
@@ -305,6 +305,8 @@ Built first (owner, 2026-11-12). Lives in the private site-system repository, no
 **Learns from:** site-system's README, wiki and records, and wiki-nest's backend-infrastructure decisions and guides (private); Zola 0.23 and Tera 2 documentation; Cloudflare Pages documentation; spillwavesolutions/creating-zola-static-sites-plugin (MIT).
 
 ## M8: `frugal`
+
+**Built (2026-12-08, planning phase):** `skills/frugal/` with eight modes (`output`, `code`, `tool-output`, `context`, and new `records`, `skills`, `handoff`, `measure`), size budgets in `budgets.toml` checked by `agents-check --budget`, STATE cut to the current position as the first proof, and a proposed [rtk and qmd trial plan](architecture/frugal-tool-trials.md). Workstation's own workflows extend these rules there. The original plan follows.
 
 Saving tokens without losing substance. Instructions first; tools only when installed. References:
 

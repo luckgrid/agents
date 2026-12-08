@@ -6,11 +6,11 @@ Agent Skills modules for the Workbench guest's harnesses (Claude Code, Codex and
 
 ## Skills
 
-M10's `workspace*` skills: `workspace`, `workspace-open`, `workspace-worktree`, `workspace-status`, `workspace-maintain` and `workspace-handoff` (handoff/resume refinement). The first install pin follows them, with Workbench's prerequisites. The modules, their order and the namespaces registry are in the [roadmap](wiki/program.md); Workbench's own skills (`workbench-*`) are in Workstation.
+Thirteen modules: the `workspace*` skills (M10), the `council` trio (M2), `orchestration` (M3), `wiki` (M4), `grill` (M5) and `frugal` (M8, the token-economy rules). [STATE](wiki/records/STATE.md) says which are pinned and installed. The modules, their order and the namespaces registry are in the [roadmap](wiki/program.md); Workbench's own skills (`workbench-*`) are in Workstation.
 
 ## Wiki
 
-This README is the entry point and holds the rules. The [wiki](wiki/README.md) holds the details: how the repository works and why, where it stands ([STATE](wiki/records/STATE.md)), the [roadmap](wiki/program.md), and dated records of each change. Records follow Luckgrid's shared wiki template (see `wiki/README.md`), and preserve evidence exactly while summarising the owner's intent faithfully, quoting the owner only when asked. Record material changes, decisions, evidence and review rounds; incidental internal steps need no separate record.
+This README is the entry point and holds the rules. The [wiki](wiki/README.md) holds the details: how the repository works and why, where it stands ([STATE](wiki/records/STATE.md)), the [roadmap](wiki/program.md), and dated records of each change. Records follow Luckgrid's shared wiki template (see `wiki/README.md`), and preserve evidence exactly while summarising the owner's intent faithfully, quoting the owner only when asked. A change is recorded by its commits and PR description, which carry the handoff; there are no default session records (owner, 2026-12-08). Write a record only for a decision, durable research or an incident.
 
 ## No secrets
 
@@ -32,7 +32,7 @@ The rules:
 - **Three tiers, and rules only tighten downward:** public modules here, Workbench's skills in Workstation, project skills in their own repositories. Public methods are narrowed by the guest's restrictions, then a project's. A project may narrow a guest or public workflow, never relax the guest boundary, and no skill overrides harness instructions, permissions or sandbox enforcement.
 - **Name, don't path.** Modules refer to each other by skill and mode name, each such reference with a one-line fallback for when that skill isn't installed. A fallback stops if a required rule or prerequisite is unavailable.
 
-Run `scripts/check.sh` (it needs only `python3`, 3.9 or later). It takes a skills folder (`skills/` by default; another repository's as an absolute path) and `--namespaces a,b,…`; `scripts/check.sh --self-test` checks the check against its fixtures in `scripts/fixtures/`. [Skill modules](wiki/architecture/skill-sources.md) says what it proves and what it doesn't.
+Run `scripts/check.sh` (it needs only `python3`, 3.9 or later). It takes a skills folder (`skills/` by default; another repository's as an absolute path) and `--namespaces a,b,…`; `scripts/check.sh --self-test` checks the check against its fixtures in `scripts/fixtures/`. [Skill modules](wiki/architecture/skill-sources.md) says what it proves and what it doesn't. Size budgets for skills and entry pages are in `budgets.toml`, checked by `cargo run -q -p agents-check -- --budget` (`frugal` `skills`).
 
 ## Using these skills
 
