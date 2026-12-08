@@ -2,6 +2,7 @@
 //!
 //! The native engine does not exec `scripts/check.sh` or Python for validation.
 
+pub mod budget;
 pub mod folder;
 pub mod frontmatter;
 pub mod markdown;

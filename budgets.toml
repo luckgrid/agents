@@ -1,0 +1,42 @@
+# Size budgets, checked by `agents-check --budget` (the `frugal` skill's
+# `skills` and `records` modes). Sizes are UTF-8 file bytes. A file over `warn`
+# is reported; a file over `fail` fails the check. Paths are relative to this
+# file. Lowering a limit is free; raising one is an owner decision.
+
+[skills]
+folder = "skills"
+# Loaded at startup for every installed skill. The specification's own limit
+# (1024 characters) is enforced by the module check.
+description = { warn = 640 }
+# Loaded whenever the skill is used: the router and its hard rules.
+skill_md = { warn = 6144, fail = 8192 }
+# Each reference, loaded only when a task needs that mode.
+reference = { warn = 8192, fail = 12288 }
+
+# Entry pages: read to orient, so they hold the current position only.
+
+[[entry]]
+path = "README.md"
+warn = 6144
+fail = 8192
+
+[[entry]]
+path = "wiki/README.md"
+warn = 6144
+fail = 8192
+
+[[entry]]
+path = "wiki/records/STATE.md"
+warn = 6144
+fail = 8192
+
+# Warn only until the roadmap is slimmed to the current plan (owner,
+# 2026-12-08); then add `fail = 24576`.
+[[entry]]
+path = "wiki/program.md"
+warn = 16384
+
+# The records index grows with each record; warn only.
+[[entry]]
+path = "wiki/records/README.md"
+warn = 8192

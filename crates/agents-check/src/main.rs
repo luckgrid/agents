@@ -3,6 +3,7 @@
 //! Default engine is the native Rust port. `--engine baseline` still runs the
 //! extracted Python body from `docs/baseline-check.py` for comparison.
 
+use agents_check::budget::run_budget;
 use agents_check::{run_native, RunOptions};
 use clap::error::ErrorKind;
 use clap::{Parser, ValueEnum};
@@ -35,6 +36,15 @@ struct Args {
     /// Run the embedded self-test corpus.
     #[arg(long = "self-test")]
     self_test: bool,
+
+    /// Check file sizes against the budget file instead of validating modules.
+    #[arg(long = "budget")]
+    budget: bool,
+
+    /// Budget file for --budget (default: budgets.toml at the repository root).
+    /// Its paths are relative to its own folder.
+    #[arg(long = "budget-file", value_name = "PATH", requires = "budget")]
+    budget_file: Option<PathBuf>,
 
     /// Validation engine.
     #[arg(long = "engine", value_enum, default_value_t = Engine::Native)]
@@ -93,6 +103,7 @@ fn usage_unknown(option: &str) -> ! {
     eprintln!("FAIL unknown option {option}");
     eprintln!("usage: agents-check [--namespaces a,b,...] [<skills folder>]");
     eprintln!("       agents-check --self-test");
+    eprintln!("       agents-check --budget [--budget-file <path>]");
     std::process::exit(2);
 }
 
@@ -114,6 +125,8 @@ fn parse_args() -> Args {
                                 "--namespaces"
                                     | "--self-test"
                                     | "--engine"
+                                    | "--budget"
+                                    | "--budget-file"
                                     | "--help"
                                     | "-h"
                             )
@@ -129,6 +142,15 @@ fn parse_args() -> Args {
 fn main() {
     let args = parse_args();
     let root = find_repo_root();
+
+    if args.budget {
+        if args.self_test || args.namespaces.is_some() || args.skills_folder.is_some() {
+            eprintln!("FAIL --budget takes only --budget-file");
+            std::process::exit(2);
+        }
+        let file = args.budget_file.unwrap_or_else(|| root.join("budgets.toml"));
+        std::process::exit(run_budget(&file));
+    }
 
     match args.engine {
         Engine::Native => {
