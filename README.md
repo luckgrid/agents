@@ -10,7 +10,7 @@ Thirteen modules: the `workspace*` skills (M10), the `council` trio (M2), `orche
 
 ## Wiki
 
-This README is the entry point and holds the rules. The [wiki](wiki/README.md) holds the details: how the repository works and why, where it stands ([STATE](wiki/records/STATE.md)), the [roadmap](wiki/program.md), and dated records of each change. Records follow Luckgrid's shared wiki template (see `wiki/README.md`), and preserve evidence exactly while summarising the owner's intent faithfully, quoting the owner only when asked. A change is recorded by its commits and PR description, which carry the handoff; there are no default session records (owner, 2026-12-08). Write a record only for a decision, durable research or an incident.
+This README is the entry point and holds the rules. The [wiki](wiki/README.md) holds the details: how the repository works and why, where it stands ([STATE](wiki/records/STATE.md)), the [roadmap](wiki/program.md), and dated records of each change. Records follow Luckgrid's shared wiki template (see `wiki/README.md`), and preserve evidence exactly while summarising the owner's intent faithfully, quoting the owner only when asked. A change is recorded by its commits and PR description, which carry the handoff; there are no default session records (owner, 2026-12-08). Write a record only for a decision, durable research or an incident; evidence an environment requires is still kept where it says.
 
 ## No secrets
 

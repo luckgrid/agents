@@ -1,18 +1,22 @@
 # handoff
 
 A handoff packet tells the next actor what to do and where the evidence is,
-in as little as it takes to act safely. It travels in the commit message body
-or the PR description, not in a separate file.
+in as little as it takes to act safely. By default it travels in the commit
+message body or the PR description. The packet sets the bounded form; where an
+environment's handoff skill names where notes are published, which fields are
+required or which evidence must be retained, those rules win (see the last
+section).
 
 ## The packet
 
 ```text
 Mission: <the goal and what counts as done, one or two sentences>
 Refs:
-- <repository> <branch> @ <full commit SHA>
+- <repository> <branch> @ <full candidate SHA>
+- Base: <base ref> @ <full SHA>; target: <integration branch>
 - <PR, issue, thread or record locators the next actor needs>
 Checks:
-- <command or gate> -> <result> @ <the exact SHA it covered>
+- <command or gate> -> <result> @ <the full SHA it covered>
 - Not checked: <what wasn't run, and why>
 Next: <the single next action, and who takes it>
 ```
@@ -21,14 +25,20 @@ Add these lines only when they hold something:
 
 - `Open:` unresolved findings or questions, each with its locator.
 - `Recovery:` an interrupted operation's state and what not to retry blindly.
+- `Provenance:` who produced the work or the checks (role, harness, model,
+  reviewer), when a review or the environment needs to judge it.
+- `Evidence:` locators of retained receipts or run history the environment
+  requires; durable copies, not links that can expire.
 
 ## Limits
 
 - At most about 40 lines or 2 KiB. Over that, link out instead of adding text.
-- Facts by locator: commits by full SHA, PRs by number, files at a SHA. Never
-  machine-specific paths, hostnames or live pane and session IDs.
-- Checks name the revision they covered. A check on an older SHA is reported
-  as stale, not passed.
+  The limit never drops a field the environment requires.
+- Facts by locator: commits by full 40-character SHA, PRs by number, files at a
+  SHA. No absolute machine-specific paths (use `~/…` where the environment
+  allows home-relative locators), hostnames or live pane and session IDs.
+- Checks name the full revision they covered. A check on an older SHA is
+  reported as stale, not passed.
 - No narrative of the session. The diff, the commits and the PR thread already
   hold it.
 
@@ -47,8 +57,11 @@ equals the packet's SHA. If anything moved, the checks are stale: re-run them
 or report and stop. A packet never authorizes more than its environment's rules
 already allow.
 
-## With `workspace-handoff`
+## With `workspace-handoff` and environment rules
 
-When `workspace-handoff` is installed, its notes use this packet as their
-bounded form and add the workspace fields it requires. If it isn't installed,
-this packet is the whole note.
+When `workspace-handoff` is installed, every field it requires, its durable
+evidence field, its publication rules and its fallback stay in force; this
+packet is only the bounded form they are written in. The same holds for an
+environment's publication skill (in Workbench, `workbench-handoff`). Until an
+environment admits a different relay, keep its installed handoff path. If
+neither is installed, this packet is the whole note.

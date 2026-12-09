@@ -30,17 +30,22 @@ own progressive disclosure) before writing a custom method on top of them.
   decisions and records are written for readers who weren't there; terse chat
   style is for replies only.
 - **Current position, not history.** Entry pages (README, STATE, the roadmap)
-  say where things stand now. History lives in git and is linked, not copied.
-- **Link, don't copy.** Evidence, check output and other records are cited by
-  locator (commit, PR, file at a SHA), never pasted into a second home.
+  say where things stand now, open gates and holds included. History lives in
+  git and is linked, not copied.
+- **Link, don't copy, unless retention requires it.** Evidence, check output
+  and other records are cited by locator (commit, PR, file at a SHA). Git and
+  PRs carry the narrative; they don't replace receipts, run history or private
+  evidence that an environment requires, and a required copy is kept before a
+  link can expire.
 - **Tools only when installed.** rtk, qmd and similar tools are used if present
   and never installed by this skill; admitting one to an environment is that
   environment's decision. Without them, the same rule holds with standard
   commands.
 - **No savings claims without a measurement.** Say what was measured, how, and
   on what; otherwise make no claim. See `measure`.
-- **Rules only tighten downward.** An environment or project may narrow these
-  rules (a lower budget, a stricter packet); it may not relax the hard rules.
+- **Environment rules win where more specific.** An environment or project may
+  narrow these rules (a lower budget, a stricter packet, its own decision and
+  publication conventions); it may not relax the hard rules.
 
 ## Budgets
 
