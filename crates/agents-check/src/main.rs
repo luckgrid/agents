@@ -38,7 +38,11 @@ struct Args {
     self_test: bool,
 
     /// Check file sizes against the budget file instead of validating modules.
-    #[arg(long = "budget")]
+    /// Takes only --budget-file; module-check options are rejected with it.
+    #[arg(
+        long = "budget",
+        conflicts_with_all = ["namespaces", "self_test", "engine", "skills_folder"]
+    )]
     budget: bool,
 
     /// Budget file for --budget (default: budgets.toml at the repository root).
@@ -46,9 +50,9 @@ struct Args {
     #[arg(long = "budget-file", value_name = "PATH", requires = "budget")]
     budget_file: Option<PathBuf>,
 
-    /// Validation engine.
-    #[arg(long = "engine", value_enum, default_value_t = Engine::Native)]
-    engine: Engine,
+    /// Validation engine [default: native]. Not valid with --budget.
+    #[arg(long = "engine", value_enum)]
+    engine: Option<Engine>,
 
     /// Skills folder (default: skills/ under repository root).
     #[arg(value_name = "SKILLS_FOLDER")]
@@ -144,15 +148,12 @@ fn main() {
     let root = find_repo_root();
 
     if args.budget {
-        if args.self_test || args.namespaces.is_some() || args.skills_folder.is_some() {
-            eprintln!("FAIL --budget takes only --budget-file");
-            std::process::exit(2);
-        }
+        // clap rejects module-check options with --budget (exit 2).
         let file = args.budget_file.unwrap_or_else(|| root.join("budgets.toml"));
         std::process::exit(run_budget(&file));
     }
 
-    match args.engine {
+    match args.engine.unwrap_or(Engine::Native) {
         Engine::Native => {
             let opts = RunOptions {
                 namespaces: args.namespaces,
