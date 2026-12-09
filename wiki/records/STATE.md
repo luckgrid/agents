@@ -2,10 +2,10 @@
 id: AS-STATE
 kind: state
 title: State
-summary: "Where luckgrid/agents stands now: thirteen source skills with frugal added, first pin 44f44ca… installed by U16, validator parity on main, and what is open. Current position only; history is in git."
+summary: "Where luckgrid/agents stands now: twelve source skills on main (frugal is a candidate in #43), first pin 44f44ca… installed by U16, validator parity on main, and the open gates and holds. Current position only; history is in git."
 status: active
 created: 2026-11-12
-updated: 2026-12-08  # frugal; cut to current position
+updated: 2026-12-09  # AG-R04: candidate vs main; holds restored
 related: [AS-PROGRAM, AS-ADR-0001, AS-ADR-0002, AS-ADR-0003, AS-ARCH-GUEST-INSTALL, AS-REC-2026-11-28-U16-CELL-S1]
 ---
 
@@ -17,26 +17,27 @@ Current position only. The full history of this page, up to 2026-12-07, is the [
 
 | Area | Position |
 | --- | --- |
-| Source skills | Thirteen on `main`: `workspace`, `workspace-open`, `-worktree`, `-status`, `-maintain`, `-handoff` (M10); `council`, `council-review`, `council-remediate` (M2); `orchestration` (M3); `wiki` (M4); `grill` (M5); `frugal` (M8, added in the 2026-12-08 planning phase) |
-| Installed pin | `44f44ca2da5e44582689e54c906c43cc9e635e94` (#32), set by [Workstation #123](https://github.com/luckgrid/workstation/pull/123); U16 installed it on 2026-11-28 (12 skills from the pin, 8 from Workbench). Source is ahead of the pin (#38 handoff guidance, #40 parity, `frugal`); no newer pin |
+| Source skills | Twelve on `main` at `d6b5018`: `workspace`, `workspace-open`, `-worktree`, `-status`, `-maintain`, `-handoff` (M10); `council`, `council-review`, `council-remediate` (M2); `orchestration` (M3); `wiki` (M4); `grill` (M5). Candidate, not merged: `frugal` (M8) in [#43](https://github.com/luckgrid/agents/pull/43) |
+| Installed pin | `44f44ca2da5e44582689e54c906c43cc9e635e94` (#32), set by [Workstation #123](https://github.com/luckgrid/workstation/pull/123); U16 installed it on 2026-11-28 (12 skills from the pin, 8 from Workbench). `main` is ahead of the pin (#38 handoff guidance, #40 parity); no newer pin |
 | Cell S1 | Claude and Cursor harness checks accepted. Still open: owner evidence-window checks 5 and 8, Codex checks 3 and 6, and check 10's worker half ([record](2026-11-28-u16-cell-s1-reconciliation.md)) |
-| Validator | `scripts/check.sh` is the production check. `agents-check` (Rust, `crates/`) has native parity on `main` (#27, #40) and a size-budget check (`--budget`, `budgets.toml`). The [AG1.2 contract](../architecture/ag12-check-contract.md) is proposed; checker cutover and Moon admission are open |
-| Size budgets | `budgets.toml`: `SKILL.md` warn 6 KiB / fail 8 KiB, references warn 8 / fail 12 KiB, descriptions warn 640 B, STATE warn 6 / fail 8 KiB. Warnings now: `program.md` (warn-only until slimmed), `council` and `workspace` cores, `council`'s description |
-| Records | No default session records (owner, 2026-12-08). A change's record is its commits and PR; threads live in Wiki Nest's register (TH-04, TH-05, TH-12, TH-16, TH-17). Write a record only for a decision or durable research (`frugal` `records`) |
+| Validator | `scripts/check.sh` is the production check. `agents-check` (Rust, `crates/`) has native parity on `main` (#27, #40); #43 adds a size-budget check (`--budget`, `budgets.toml`), unmerged. U16 copies skill folders, not the validator binary; runtime admission is separate. The [AG1.2 contract](../architecture/ag12-check-contract.md) is proposed; checker cutover and Moon admission are open |
+| Size budgets (#43, unmerged) | `budgets.toml`: `SKILL.md` warn 6 KiB / fail 8 KiB, references warn 8 / fail 12 KiB, descriptions warn 640 B, STATE warn 6 / fail 8 KiB. Warnings now: `program.md` (warn-only until slimmed), `council` and `workspace` cores, `council`'s description |
+| Records | No default session records (owner, 2026-12-08). A change's record is its commits and PR; threads live in Wiki Nest's register (TH-04, TH-05, TH-12, TH-16, TH-17). Write a record only for a decision, durable research or an incident; evidence an environment requires (receipts, run history, private evidence) is still kept where it says (`frugal` `records`, #43) |
 
 ## Open
 
 | Item | Next |
 | --- | --- |
-| Slim `wiki/program.md` (49.8 KB) to the current plan | Follow-up in this planning phase; then give it a `fail` limit |
+| Slim `wiki/program.md` to the current plan | Follow-up in this planning phase; then give it a `fail` limit |
 | Slim the `council` and `workspace` cores under 6 KiB | Follow-up; both are installed skills, so review the change |
 | rtk and qmd trial | [Plan](../architecture/frugal-tool-trials.md) is proposed; admission is Workbench's catalog decision in Workstation |
 | Workstation's own rules on top of `frugal` | In Workstation: guest skills to short cores, its STATE, its budgets file |
 | Guest named-ref sync after #35/#36 | Open in the guest ([closeout](2026-12-01-workspace-interaction-communication-integration.md)) |
+| `council` F1: admitted review-loop use | Pinned and guest-installed at `44f44ca…`; admitted loop use still needs Workbench's side |
 | P11 packaging contract | [Proposed](../architecture/p11-packaging-contract.md); consumer pair B (`wiki` + `workspace-handoff`) chosen 2026-11-27 |
 | M6 `design-system`, M9 `triage` | Not started ([roadmap](../program.md#order)) |
 | AG2 shared instructions, AG3 settings baseline with the agent-config overlay | After AG1 cutover ([steps](../architecture/agents-workspace.md#steps-and-proof-gates)) |
-| Writing capability (P8–P10) | Evidence outline only; corpus ingress and audit outstanding ([architecture](../architecture/writing-system.md)) |
+| Writing capability (P8–P10) | Evidence outline only; corpus ingress and authority audit outstanding; P9 qualification and P10 structural gates open; no registered write skill ([architecture](../architecture/writing-system.md)) |
 | Proposed architecture, not built | [Coordination API](../architecture/workspace-coordination.md), [integration delivery](../architecture/integration-delivery.md), [conduct/session migration](../architecture/conduct-session-migration.md), [council phase two](../architecture/council-phase-two.md), [capability evolution](../architecture/skill-capability-evolution.md), [Control/Record/Audit](../architecture/control-record-audit.md) |
 
 ## Binding decisions
