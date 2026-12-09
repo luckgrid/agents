@@ -17,7 +17,7 @@
 //!
 //! A configured input that is missing, of the wrong type, unreadable or not
 //! UTF-8 (for `SKILL.md`), a `SKILL.md` without parseable front matter or a
-//! non-empty `description`, and any folder-enumeration error are failures,
+//! non-empty `description`, an empty skill scan and enumeration errors fail,
 //! never silent skips. A budget file that checks nothing, or names an entry
 //! or a skills section with no limit, is rejected.
 //!
@@ -432,10 +432,18 @@ pub fn measure(budgets: &Budgets, base: &Path) -> Report {
                 .errors
                 .push(format!("{label}: symlinked skill folder; {NO_SYMLINKS}")),
             // Regular files directly in the skills folder are not skills.
-            Ok(Kind::File) | Ok(Kind::Missing) => {}
+            Ok(Kind::File) => {}
+            Ok(Kind::Missing) => report
+                .errors
+                .push(format!("{label}: disappeared during enumeration")),
             Ok(Kind::Other) => report.errors.push(format!("{label}: not a folder")),
             Err(e) => report.errors.push(format!("{label}: {e}")),
         }
+    }
+    if report.skill_count == 0 {
+        report
+            .errors
+            .push(format!("{}: no skill folders found", sk.folder));
     }
     report
 }
@@ -811,6 +819,14 @@ warn = 10
         assert_fails_with(&d, "FAIL skills:");
         d.write_text("skills", "a file");
         assert_fails_with(&d, "skills: not a folder");
+    }
+
+    #[test]
+    fn empty_configured_skills_folder_fails() {
+        let d = passing();
+        fs::remove_dir_all(d.path("skills/alpha")).unwrap();
+        d.write_text("skills/README.md", "not a skill");
+        assert_fails_with(&d, "skills: no skill folders found");
     }
 
     #[test]
