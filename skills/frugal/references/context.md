@@ -25,7 +25,12 @@ Read what the task needs, in the order that finds it cheapest.
 - Large generated files (lock files, build output, logs, data) are searched,
   never read whole.
 - Dated records are history. Read them when the task is about that history, not
-  to orient.
+  to orient. For architecture migration, follow stable IDs, source locators and
+  supersession links; retain unresolved decisions and provenance.
+- An index is a derived view, not the owner of the facts. Verify relevant hits
+  against the owning source and revision before a decision or write. Check
+  scope and freshness; fall back to the source if the index is stale, partial
+  or unavailable. Never expand access or sync private context just to save tokens.
 
 ## qmd, when installed
 
