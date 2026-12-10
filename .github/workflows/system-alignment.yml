@@ -1,0 +1,72 @@
+name: System alignment checks
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      RUSTUP_TOOLCHAIN: 1.98.1
+
+    steps:
+      - name: Check out exact PR head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Verify clean checkout
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test -z "$(git status --porcelain)"
+
+      - name: Install CI tools
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt --component clippy
+          pipx install rumdl==0.3.2
+
+      - name: Shell validator and self-test
+        run: |
+          ./scripts/check.sh
+          ./scripts/check.sh --self-test
+
+      - name: Locked Rust build and tests
+        run: |
+          cargo build --locked
+          cargo test --locked -p agents-check
+
+      - name: Rust validator self-test and budget
+        run: |
+          ./target/debug/agents-check --self-test
+          ./target/debug/agents-check --budget
+
+      - name: Validator parity
+        run: ./scripts/ag1-compare.sh
+
+      - name: Markdown lint
+        run: rumdl check wiki skills README.md crates/agents-check/README.md
+
+      - name: Rust formatting and Clippy (informational)
+        if: always()
+        run: |
+          report() {
+            local name=$1
+            shift
+            if "$@"; then
+              echo "- $name passed (informational)" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "- $name reported diagnostics (informational)" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          }
+          report fmt cargo fmt --check
+          report clippy cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Verify tree unchanged
+        run: test -z "$(git status --porcelain)"

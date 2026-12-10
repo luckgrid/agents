@@ -1,2 +1,5 @@
 
 /target/
+
+# Local worker state
+.workers/
