@@ -34,9 +34,13 @@ Add these lines only when they hold something:
 
 - At most about 40 lines or 2 KiB. Over that, link out instead of adding text.
   The limit never drops a field the environment requires.
-- Facts by locator: commits by full 40-character SHA, PRs by number, files at a
-  SHA. No absolute machine-specific paths (use `~/…` where the environment
-  allows home-relative locators), hostnames or live pane and session IDs.
+- Facts by locator: commits by full object ID (40 hex for SHA-1 or 64 hex for
+  SHA-256, according to the repository's object format), PRs by number, files
+  at that revision. Record the format when crossing repositories; a short ID
+  is display only. This does not widen an installed publication route's
+  accepted inputs. No absolute machine-specific paths (use `~/…` where the
+  environment allows home-relative locators), hostnames or live pane and
+  session IDs.
 - Checks name the full revision they covered. A check on an older SHA is
   reported as stale, not passed.
 - No narrative of the session. The diff, the commits and the PR thread already
