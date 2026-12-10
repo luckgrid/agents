@@ -29,14 +29,16 @@ It follows Luckgrid's shared wiki template, the wiki structure kept in luckgrid/
 | What is open and what is next | [records/STATE.md](records/STATE.md), then [program.md](program.md) |
 | Writing capability and future Writing System boundaries (proposed) | [architecture/writing-system.md](architecture/writing-system.md) |
 | Control / Record / Audit roles vs harness profiles (proposed) | [architecture/control-record-audit.md](architecture/control-record-audit.md) |
+| Token economy: `frugal`'s rules, size budgets (`budgets.toml`) and the rtk/qmd trial plan (proposed) | `skills/frugal/`, [architecture/frugal-tool-trials.md](architecture/frugal-tool-trials.md) |
 
 ## Writing standard
 
 - Non-README pages carry `id`, `kind`, `title`, `summary`, `status`, `created`, `updated` and `related` (IDs, never slugs or paths). IDs here use the `AS-` prefix: `AS-ARCH-…`, `AS-ADR-NNNN` (in `records/decisions/`), `AS-REC-…`, `AS-PROGRAM`, `AS-STATE`, `AS-RESOURCES`, `AS-RES-…`. An ID never changes when a page moves.
 - **Status lives in one place:** [STATE](records/STATE.md). Other pages link to it instead of restating it.
+- **No default session records** (owner, 2026-12-08). A change is recorded by its commits and PR description, which carry the handoff; write a record only for a decision, durable research or an incident; required evidence stays where the environment keeps it (`frugal` `records`).
 - **Records keep their history.** A dated record is named for the date its first content happened and keeps its wording; corrections go in a later record or a dated note. Evidence (check output, hashes, tool replies) is quoted word for word.
 - **Records capture intent** (owner, 2026-11-16). Say what the owner meant, faithfully, in your own words. Quote the owner word for word only when they ask for it. When the intent is unclear, ask. Records written before 2026-11-16 keep their quotes.
-- **One record schema.** A record has the front matter listed above and, for a session, these sections in order: the intent; what was checked; the decisions, with the questions asked; the evidence; proposals; what's next. Leave out a section with nothing in it. Durable agent hand-off reports use those fields and sections where applicable; ordinary chat replies need no front matter. A Workbench tool to create and check records is proposed for a Workstation session ([seventh round](program.md#seventh-round-owner-2026-11-16)).
+- **One record schema.** A record has the front matter listed above and puts its conclusion first; leave out any section with nothing in it. A handoff uses `frugal`'s `handoff` packet in the commit or PR, not a record. Records written before 2026-12-08 keep their session sections.
 - **Label evidence.** Tell apart the owner's decisions, results the owner reported, results a session ran, upstream claims and proposals. A proposal is not acceptance.
 - **This repository is public.** The root README's no-secrets rule holds for the wiki too: no hostnames, user or account names, email addresses, IPs, keys or tokens, and paths written as `~/…`. Links to Luckgrid's private repositories are allowed, as the owner decided on 2026-11-12 ([record](records/2026-11-12-workstation-links.md)), and say that they are private.
 

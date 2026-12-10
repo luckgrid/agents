@@ -25,6 +25,8 @@ Portable notes use repository locators (for example `luckgrid/agents`), branch n
 
 ## Required fields (every handoff or resume note)
 
+Bounded form: when `frugal` is installed, you may write the note in its `handoff` packet form (mission, refs, checks, next action; about 2 KiB). Every field below stays required, and the hard rules on publication and evidence below are unchanged. If `frugal` isn't installed, use this table alone.
+
 | Field | Content |
 | --- | --- |
 | Intent, scope, acceptance | What was asked; what is in and out of scope; how done is judged |
