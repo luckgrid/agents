@@ -4,7 +4,7 @@ Portable Agent Skills, shared agent configuration conventions and skill validati
 
 ## Start here
 
-- [Skills](skills/README.md): find a skill and read its `SKILL.md`.
+- [Skills](docs/skills.md): find a skill and read its `SKILL.md`.
 - [Documentation](docs/README.md): module conventions, checks and integration boundaries.
 - [Validator](crates/agents-check/README.md): native and baseline checks.
 

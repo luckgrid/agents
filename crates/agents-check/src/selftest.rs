@@ -219,7 +219,7 @@ pub fn self_test(root: &Path) -> i32 {
         let (e, w) = check_skill(&d, Some(fixture_ns), root);
         expect("legacy-entrypoint-local", e, w, Some("no README.md"), None);
         let (e, w, _) = check_folder(d.parent().unwrap(), Some(fixture_ns), false, true, root, root);
-        expect("legacy-entrypoint-external", e, w, None, None);
+        expect("legacy-entrypoint-external", e, w, Some("no README.md"), None);
     }
     {
         let d = copy_case("symlink-inside");

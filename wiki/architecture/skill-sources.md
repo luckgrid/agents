@@ -55,7 +55,7 @@ Every skill, in every repository, is named `<namespace>` or `<namespace>-<name>`
 
 `scripts/check.sh [--namespaces a,b,…] [<skills folder>]` needs only `python3` (3.9 or later, run with `-I`) and changes nothing. The folder is `skills/` by default; a relative folder is resolved against the repository root, so another repository's is given as an absolute path. For each immediate child folder:
 
-1. **Files:** `SKILL.md` and `README.md` are present (explicit external folders may still use legacy `CREDITS.md`); no symlink anywhere in the folder; no `UPSTREAM.md`; text is UTF-8.
+1. **Files:** `SKILL.md` and `README.md` are present (including explicit external folders); no symlink anywhere in the folder; no `UPSTREAM.md`; text is UTF-8.
 2. **Front matter:** only the fields the specification lists (`name`, `description`, `license`, `compatibility`, `metadata`, `allowed-tools`), each once; `name` equals the folder name, uses lowercase letters, digits and single hyphens, and is at most 64 characters; `description` is present and at most 1024 characters; `compatibility` at most 500.
 3. **Namespaces:** with `--namespaces`, every `name` is one of them or starts with one followed by `-`. For the default folder, this repository's namespaces are used.
 4. **References:** `references/` holds only `.md` files and no subfolders; every relative link in `SKILL.md` and the references (outside code) resolves to a file inside the skill's folder; every reference is linked from `SKILL.md`.

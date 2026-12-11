@@ -22,6 +22,6 @@ A module is a self-contained folder `skills/<name>/`. Its human entry point is `
 
 Run `scripts/check.sh` and `scripts/check.sh --self-test` with Python 3.9+. For the native checker, run `cargo test --locked -p agents-check`, `cargo run --locked -q -p agents-check -- --self-test`, `scripts/ag1-compare.sh` after the locked build, and `cargo run --locked -q -p agents-check -- --budget`. See the [validator](../crates/agents-check/README.md) and [budgets](../budgets.toml).
 
-The default Agents skills folder requires `README.md`. Explicit external folders continue accepting legacy `CREDITS.md` during migration; their owners control their cutover. The old pinned checker may reject new-format folders. Coordinate consumer validation and pin changes separately.
+Every validated skill folder requires `README.md`, including explicit external folders. The coordinated source migration has no legacy acceptance in the new validator. Keep old validator and installed pins unchanged until all consumer candidates and the installer are qualified together. Only skill directories belong directly under `skills/`; its index lives in [docs](skills.md).
 
 No check proves semantic correctness, runtime admission or authorization. The public disclosure rule in the [repository README](../README.md#no-secrets) applies throughout.

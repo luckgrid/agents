@@ -249,7 +249,7 @@ def tables(lines):
     return found
 
 
-def check_skill(folder, namespaces, allow_legacy=False):
+def check_skill(folder, namespaces):
     """Errors and warnings for one skill folder."""
     errors, warnings = [], []
     rel = shown(folder)
@@ -266,7 +266,7 @@ def check_skill(folder, namespaces, allow_legacy=False):
     if not skill.is_file() or skill.is_symlink():
         errors.append(f"{rel}: no SKILL.md")
         return errors, warnings
-    if not (folder / "README.md").is_file() and not (allow_legacy and (folder / "CREDITS.md").is_file()):
+    if not (folder / "README.md").is_file():
         errors.append(f"{rel}: no README.md")
 
     text = read_text(skill, errors)
@@ -378,7 +378,7 @@ def check_folder(folder, namespaces, root_checks, required, root):
         return errors, warnings, count
     for child in sorted(folder.iterdir()):
         if child.is_symlink() or child.is_dir():
-            e, w = check_skill(child, namespaces, allow_legacy=not root_checks)
+            e, w = check_skill(child, namespaces)
             errors += e
             warnings += w
             count += 1
@@ -455,7 +455,7 @@ def self_test():
         d = copy("legacy-entrypoint")
         (d / "README.md").rename(d / "CREDITS.md")
         expect("legacy-entrypoint-local", check_skill(d, ("fixture",)), "no README.md")
-        expect("legacy-entrypoint-external", check_folder(d.parent, ("fixture",), False, True, ROOT), None)
+        expect("legacy-entrypoint-external", check_folder(d.parent, ("fixture",), False, True, ROOT), "no README.md")
         d = copy("symlink-inside")
         os.symlink("check.md", d / "references" / "link.md")
         expect("symlink-inside", check_skill(d, ("fixture",)), "symlink in a skill folder")
