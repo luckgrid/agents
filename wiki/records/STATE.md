@@ -2,11 +2,11 @@
 id: AS-STATE
 kind: state
 title: State
-summary: "Where luckgrid/agents stands now: twelve source skills on main (frugal is a candidate in #43), first pin 44f44ca… installed by U16, validator parity on main, and the open gates and holds. Current position only; history is in git."
+summary: "Where luckgrid/agents stands now: thirteen source skills on main including frugal (#43), first pin 44f44ca… installed by U16, validator parity and budgets on main, and the open gates and holds. Current position only; history is in git."
 status: active
 created: 2026-11-12
-updated: 2026-12-09  # AG-R04: candidate vs main; holds restored
-related: [AS-PROGRAM, AS-ADR-0001, AS-ADR-0002, AS-ADR-0003, AS-ARCH-GUEST-INSTALL, AS-REC-2026-11-28-U16-CELL-S1]
+updated: 2026-12-11  # frugal landed; TH-45 pivot
+related: [AS-PROGRAM, AS-ADR-0001, AS-ADR-0002, AS-ADR-0003, AS-ARCH-GUEST-INSTALL, AS-REC-2026-11-28-U16-CELL-S1, AS-REC-2026-12-11-PIVOT-AUDIT]
 ---
 
 # State
@@ -17,11 +17,11 @@ Current position only. The full history of this page, up to 2026-12-07, is the [
 
 | Area | Position |
 | --- | --- |
-| Source skills | Twelve on `main` at `d6b5018`: `workspace`, `workspace-open`, `-worktree`, `-status`, `-maintain`, `-handoff` (M10); `council`, `council-review`, `council-remediate` (M2); `orchestration` (M3); `wiki` (M4); `grill` (M5). Candidate, not merged: `frugal` (M8) in [#43](https://github.com/luckgrid/agents/pull/43) |
-| Installed pin | `44f44ca2da5e44582689e54c906c43cc9e635e94` (#32), set by [Workstation #123](https://github.com/luckgrid/workstation/pull/123); U16 installed it on 2026-11-28 (12 skills from the pin, 8 from Workbench). `main` is ahead of the pin (#38 handoff guidance, #40 parity); no newer pin |
+| Source skills | Thirteen on `main` at `04710f9`: the twelve at `d6b5018`, plus `frugal` (M8) from [#43](https://github.com/luckgrid/agents/pull/43) (`5e02d1d`). Exact-head CI from [#44](https://github.com/luckgrid/agents/pull/44) |
+| Installed pin | `44f44ca2da5e44582689e54c906c43cc9e635e94` (#32), set by [Workstation #123](https://github.com/luckgrid/workstation/pull/123); U16 installed it on 2026-11-28 (12 skills from the pin, 8 from Workbench). `main` is ahead of the pin (`frugal`, budgets, #38/#40/#44); **no newer pin** until Workstation adopts budgets (TH-04) |
 | Cell S1 | Claude and Cursor harness checks accepted. Still open: owner evidence-window checks 5 and 8, Codex checks 3 and 6, and check 10's worker half ([record](2026-11-28-u16-cell-s1-reconciliation.md)) |
-| Validator | `scripts/check.sh` is the production check. `agents-check` (Rust, `crates/`) has native parity on `main` (#27, #40); #43 adds a size-budget check (`--budget`, `budgets.toml`), unmerged. U16 copies skill folders, not the validator binary; runtime admission is separate. The [AG1.2 contract](../architecture/ag12-check-contract.md) is proposed; checker cutover and Moon admission are open |
-| Size budgets (#43, unmerged) | `budgets.toml`: `SKILL.md` warn 6 KiB / fail 8 KiB, references warn 8 / fail 12 KiB, descriptions warn 640 B, STATE warn 6 / fail 8 KiB. Warnings now: `program.md` (warn-only until slimmed), `council` and `workspace` cores, `council`'s description |
+| Validator | `scripts/check.sh` is the production check. `agents-check` (Rust, `crates/`) has native parity on `main` (#27, #40) and a size-budget check (`--budget`, `budgets.toml`) from #43. U16 copies skill folders, not the validator binary; runtime admission is separate. The [AG1.2 contract](../architecture/ag12-check-contract.md) is proposed; checker cutover and Moon admission are open |
+| Size budgets (#43, landed) | `budgets.toml`: `SKILL.md` warn 6 KiB / fail 8 KiB, references warn 8 / fail 12 KiB, descriptions warn 640 B, STATE warn 6 / fail 8 KiB. Warnings now: `program.md` (warn-only until slimmed), `council` and `workspace` cores, `council`'s description |
 | Records | No default session records (owner, 2026-12-08). A change's record is its commits and PR; threads live in Wiki Nest's register (TH-04, TH-05, TH-12, TH-16, TH-17). Write a record only for a decision, durable research or an incident; evidence an environment requires (receipts, run history, private evidence) is still kept where it says (`frugal` `records`, #43) |
 
 ## Open
