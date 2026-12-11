@@ -1,4 +1,8 @@
-# Credits
+# council
+
+Coordinate evidence-backed deliberation and independent review. Start with [SKILL.md](SKILL.md) for the router, rules and mode references.
+
+## Credits
 
 Written in Luckgrid's own words. Ideas only; no upstream text copied. Entries and pinned commits are in the wiki's skill references, `council` section.
 
