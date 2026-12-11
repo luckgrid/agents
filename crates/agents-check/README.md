@@ -42,3 +42,7 @@ tightening rule) and run the same binary.
 
 **Not measured, by design** (matching the module check): regular files directly
 in the skills folder, and non-Markdown files in a `references` folder.
+
+## Skill entry point
+
+The default Agents folder requires `README.md` beside `SKILL.md`. Explicit external folders may use legacy `CREDITS.md` until their own migration. All validator engines share this rule; the self-test covers both acceptance and refusal of the legacy layout.

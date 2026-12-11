@@ -2,7 +2,7 @@
 id: AS-ARCH-SKILL-SOURCES
 kind: architecture
 title: Skill modules
-summary: "What a skill module is (a router SKILL.md, flat references, CREDITS.md), the three tiers and where each is installed, the namespaces rule, how modules compose, and what scripts/check.sh proves and what it doesn't."
+summary: "What a skill module is (a router SKILL.md, flat references, README.md), the three tiers and where each is installed, the namespaces rule, how modules compose, and what scripts/check.sh proves and what it doesn't."
 status: active
 created: 2026-11-12
 updated: 2026-11-15  # M0: rewritten for modules, retitled from "Skill sources"; before that, created
@@ -12,7 +12,7 @@ derived_from: GW-ADR-0014
 
 # Skill modules
 
-Every skill here is a module written in Luckgrid's own words (owner, 2026-11-12). M0 removed the linked upstream skills, their submodules and `upstream.toml`, the copied `herdr` skill, and the two `wb-` skills, which move to Workstation ([record](../records/2026-11-15-m0.md)); the earlier kinds of skill (written here, copied, linked) are described in the records that added them, from [first skills](../records/2026-11-10-first-skills.md) to [linked upstream skills](../records/2026-11-10-linked-upstream-skills.md). The rules for writing a module are in the root README; this page says how the pieces fit and why. That the repository is one, public, and installed at a pinned commit comes from Groundwork's GW-ADR-0014 decision 1 (proposed).
+Every skill here is a module written in Luckgrid's own words (owner, 2026-11-12). M0 removed the linked upstream skills, their submodules and `upstream.toml`, the copied `herdr` skill, and the two `wb-` skills, which move to Workstation ([record](../records/2026-11-15-m0.md)); the earlier kinds of skill (written here, copied, linked) are described in the records that added them, from [first skills](../records/2026-11-10-first-skills.md) to [linked upstream skills](../records/2026-11-10-linked-upstream-skills.md). The rules for writing a module are in [module documentation](../../docs/skill-modules.md); this page says how the pieces fit and why. That the repository is one, public, and installed at a pinned commit comes from Groundwork's GW-ADR-0014 decision 1 (proposed).
 
 ## The module shape
 
@@ -22,12 +22,12 @@ A module follows the [Agent Skills format](https://agentskills.io/specification)
 skills/<module>/
 ├── SKILL.md        the router: when to use it, its hard rules, a mode table naming the reference for each mode
 ├── references/     one Markdown file per mode or workflow, flat, loaded on demand
-└── CREDITS.md      what the module learned from where: repository, commit, licence, ideas taken
+└── README.md      entry point and credits: repository, commit, licence, ideas taken
 ```
 
 - **`SKILL.md` is a router:** short, always correct, and enough on its own for the module's hard rules.
 - **The mode table:** its first column is the literal mode word in backticks, and that word is the reference's file name without `.md`, so `<prefix><skill> <mode>` names a file.
-- **`CREDITS.md` names ideas, never copied text.** Every source is read for ideas only, whatever its licence ([skill references](../resources/skill-references.md)); no third-party file is committed here.
+- **`README.md` introduces the skill and credits ideas, never copied text.** Every source is read for ideas only, whatever its licence ([skill references](../resources/skill-references.md)); no third-party file is committed here.
 - **Tools:** a module that needs one says so in `compatibility`, checks that it is installed, and never installs it.
 
 ## Three tiers
@@ -55,7 +55,7 @@ Every skill, in every repository, is named `<namespace>` or `<namespace>-<name>`
 
 `scripts/check.sh [--namespaces a,b,…] [<skills folder>]` needs only `python3` (3.9 or later, run with `-I`) and changes nothing. The folder is `skills/` by default; a relative folder is resolved against the repository root, so another repository's is given as an absolute path. For each immediate child folder:
 
-1. **Files:** `SKILL.md` and `CREDITS.md` are present; no symlink anywhere in the folder; no `UPSTREAM.md`; text is UTF-8.
+1. **Files:** `SKILL.md` and `README.md` are present (explicit external folders may still use legacy `CREDITS.md`); no symlink anywhere in the folder; no `UPSTREAM.md`; text is UTF-8.
 2. **Front matter:** only the fields the specification lists (`name`, `description`, `license`, `compatibility`, `metadata`, `allowed-tools`), each once; `name` equals the folder name, uses lowercase letters, digits and single hyphens, and is at most 64 characters; `description` is present and at most 1024 characters; `compatibility` at most 500.
 3. **Namespaces:** with `--namespaces`, every `name` is one of them or starts with one followed by `-`. For the default folder, this repository's namespaces are used.
 4. **References:** `references/` holds only `.md` files and no subfolders; every relative link in `SKILL.md` and the references (outside code) resolves to a file inside the skill's folder; every reference is linked from `SKILL.md`.
