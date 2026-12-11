@@ -1,4 +1,8 @@
-# Credits
+# workspace-handoff
+
+Transfer task context and evidence between workers and sessions. Start with [SKILL.md](SKILL.md) for the router, rules and mode references.
+
+## Credits
 
 Written in Luckgrid's own words. Ideas only; no upstream text copied.
 

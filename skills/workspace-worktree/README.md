@@ -1,4 +1,8 @@
-# Credits
+# workspace-worktree
+
+Create, adopt, open and retire worktrees under ownership rules. Start with [SKILL.md](SKILL.md) for the router, rules and mode references.
+
+## Credits
 
 Written in Luckgrid's own words. Ideas only; no upstream text copied.
 

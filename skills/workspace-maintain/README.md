@@ -1,4 +1,8 @@
-# Credits
+# workspace-maintain
+
+Inspect and maintain workspace artifacts within retention rules. Start with [SKILL.md](SKILL.md) for the router, rules and mode references.
+
+## Credits
 
 Written in Luckgrid's own words. Ideas only; no upstream text copied.
 
