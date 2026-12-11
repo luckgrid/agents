@@ -1,6 +1,6 @@
 # Shared tool integration
 
-Status: proposed. This is a placement and qualification plan, not a runtime, skill namespace, dependency or installation contract.
+Status: ownership and first pilot accepted by the owner, 2026-12-11. Interface details and qualification remain proposed; no runtime, new namespace, dependency or installation is authorized.
 
 ## Ownership
 
@@ -38,10 +38,34 @@ Use the owning Tools catalog and existing system capability, work, event and art
 
 ## Delivery order
 
-1. Inventory existing skills and standard tools; select a read-only pilot (Markdown lookup).
+1. Inventory existing skills and standard tools; use the selected Markdown retrieval pilot.
 2. Map to the owning Tools interface, pin the version in the authorized environment and compare baseline and tool-assisted results.
 3. Measure selected-context bytes, elapsed time and accepted output quality with Frugal's measurement method.
 4. Extract generic implementation only where reuse and stable interface are proved. Keep domain validation with its owner.
 5. Review source, qualify exact candidate, then separately approve distribution, installation and runtime admission.
 
 Do not introduce a generic adapter framework or migrate the Agents checker wholesale before evidence.
+
+## First pilot: Markdown retrieval
+
+Use `wiki` and `frugal` as two consumers of one admitted, optional Markdown index. The tool's own CLI and schema are authoritative; no duplicate index or search API is introduced. Start after the shared resource/index contract qualification gate, not in parallel with an unresolved contract change.
+
+| Input | Requirement |
+| --- | --- |
+| Scope | One authorized, audience-separated source root per local index; no hidden worker state or mixed audiences |
+| Candidate | Exact source revision, object format and namespace-qualified resource identity when resource mode is required |
+| Tool | Exact version and declared interface; derived database outside the source tree |
+| Query | Explicit ID, path, relationship or bounded retrieval question; a small selected context budget |
+
+Compare ordinary file discovery and source reading with index-assisted lookup. Build the index in authorized scratch using the owning tool. Read the SQLite index in read-only mode; verify its schema and completeness. Reopen the exact source at its recorded revision and compare its digest before using an index result as evidence. Local projection keys are not resource identities. The index never decides authority. Do not sync or export derived databases.
+
+| Fixture | Required result |
+| --- | --- |
+| Exact ID and related page | Both methods resolve the same source and preserve citations |
+| Duplicate or absent ID | No invented or arbitrarily selected identity |
+| Stale source digest | Refuse the stale result; rebuild only with authorization or read the authoritative source |
+| Partial index | Non-zero by default; inspect partial metadata even if partial publication was explicitly allowed; never qualify incomplete coverage |
+| Missing tool or unsupported schema | Fall back to direct source reads, disclose reduced coverage, stop if required evidence is unavailable |
+| Unauthorized or mixed audience | Refuse indexing; never widen scope or export private data |
+
+Record exact source/tool revisions, fixture results, selected-context bytes, elapsed time and accepted-output quality for both consumers. A faster or smaller output is not acceptance if the evidence or semantic result regresses. Run independent review before adoption; distribution, pinning, installation and admission remain separate.

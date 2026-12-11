@@ -27,3 +27,7 @@ Run `scripts/check.sh` and `scripts/check.sh --self-test` with Python 3.9+. For 
 Every validated skill folder requires `README.md`, including explicit external folders. The coordinated source migration has no legacy acceptance in the new validator. Keep old validator and installed pins unchanged until all consumer candidates and the installer are qualified together. Only skill directories belong directly under `skills/`; its index lives in [docs](skills.md).
 
 No check proves semantic correctness, runtime admission or authorization. The public disclosure rule in the [repository README](../README.md#no-secrets) applies throughout.
+
+## Coordinated cutover
+
+The owner selected immediate coordinated source migration on 2026-12-11. External owners must migrate their skill entrypoints and qualify the strict validator against their exact heads before the source cutover is accepted. Do not use a temporary legacy bypass, change installed pins or install skills as part of the source migration. The installer must accept the directory-only skill root and preserve ownership and rollback checks.

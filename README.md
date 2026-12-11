@@ -15,6 +15,7 @@ Copy the complete `skills/<name>/` folder into a compatible harness's skill loca
 Run from an authorized development environment:
 
 ```sh
+python3 scripts/namespaces.py
 ./scripts/check.sh
 ./scripts/check.sh --self-test
 cargo test --locked -p agents-check
