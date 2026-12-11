@@ -12,13 +12,15 @@ A module is a self-contained folder `skills/<name>/`. Its human entry point is `
 ## Rules
 
 - Write in original words; credit ideas, not copied upstream text. A required tool is declared in `compatibility`; check availability and never install it as a side effect.
-- Names are `<namespace>` or `<namespace>-<name>`, in full words, with one owning repository per namespace. Register a new namespace with its first actual skill using the [registry](../wiki/program.md#namespaces-owner-2026-11-14).
+- Names are `<namespace>` or `<namespace>-<name>`, in full words, with one owning repository per namespace. Register a new namespace with its first actual skill using the [registry](namespaces.md).
 - Invocation is `<prefix><skill> [<mode>] [args]` (Codex uses `$`; Claude Code and Cursor use `/`). The mode table's first cell is the literal mode word in backticks.
 - Rules only tighten downward: public methods, environment rules, then project rules. Skills cannot override harness instructions, permissions or sandbox enforcement.
 - Reference another module by skill and mode name, with a one-line fallback. Stop if a required prerequisite or rule is unavailable.
 - Record durable decisions, research and incidents as appropriate; routine changes use commits and PR descriptions. Preserve required environment evidence separately.
 
 ## Checks
+
+Run `python3 scripts/namespaces.py` to verify all generated registry projections. Edit `namespaces.json` and use `--write` to regenerate them. Existing reserved names are preserved; adding a new namespace needs its first skill and owning repository.
 
 Run `scripts/check.sh` and `scripts/check.sh --self-test` with Python 3.9+. For the native checker, run `cargo test --locked -p agents-check`, `cargo run --locked -q -p agents-check -- --self-test`, `scripts/ag1-compare.sh` after the locked build, and `cargo run --locked -q -p agents-check -- --budget`. See the [validator](../crates/agents-check/README.md) and [budgets](../budgets.toml).
 

@@ -1,8 +1,7 @@
 
 import os, pathlib, re, shutil, sys, tempfile, urllib.parse
 
-# This repository's namespaces. Source: the namespaces registry in
-# wiki/program.md (owner, 2026-11-14); change both together.
+# Generated from namespaces.json by scripts/namespaces.py.
 NAMESPACES = ("council", "orchestration", "wiki", "workspace", "grill", "design-system", "frugal", "triage")
 # The fields the Agent Skills specification lists for SKILL.md's front matter.
 FIELDS = {"name", "description", "license", "compatibility", "metadata", "allowed-tools"}

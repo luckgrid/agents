@@ -161,21 +161,7 @@ skills/<module>/
 
 ### Namespaces (owner, 2026-11-14)
 
-The registry: each namespace, the repository that owns it, and its tier. A new namespace is added here first, in the same PR as its first skill.
-
-| Namespace | Owner | Tier | Roadmap |
-| --- | --- | --- | --- |
-| `council` | luckgrid/agents | public | [M2](#m2-council) |
-| `orchestration` | luckgrid/agents | public | [M3](#m3-orchestration) |
-| `wiki` | luckgrid/agents | public | [M4](#m4-wiki) |
-| `workspace` | luckgrid/agents | public | [M10](#m10-workspace) |
-| `grill` | luckgrid/agents | public | [M5](#m5-grill) |
-| `design-system` | luckgrid/agents | public | [M6](#m6-design-system) |
-| `frugal` | luckgrid/agents | public | [M8](#m8-frugal) |
-| `triage` | luckgrid/agents | public | [M9](#m9-triage) |
-| `workbench` | luckgrid/workstation (private) | Workbench | [M1](#m1-workbench); `workbench-guest-rules` and `workbench-herdr` from M0's companion |
-| `site-system` | luckgrid/site-system (private) | project | [M7](#m7-site-system-a-project-skill-in-site-system), done |
-| `workstation` | luckgrid/workstation (private) | project | Project skill in that repository; guest-wide Workbench rules stay under `workbench` |
+The current registry is [machine-readable](../namespaces.json) with [generated documentation](../docs/namespaces.md). The original anchor is retained for historical links. Registry changes follow the owning skill's first delivery; no new reservation is made here.
 
 ## M0: the module foundation
 

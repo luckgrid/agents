@@ -2,6 +2,8 @@
 
 Code-facing documentation for developers and workers. Read the relevant page when needed.
 
+- [Skills](skills.md): discover available source modules.
+- [Skill namespaces](namespaces.md): generated ownership registry.
 - [Skill modules](skill-modules.md): packaging, naming, authoring, invocation and checks.
 - [Shared tool integration](shared-tool-integration.md): proposed ownership and integration plan.
 - [Validator](../crates/agents-check/README.md): implementation and CLI contract.

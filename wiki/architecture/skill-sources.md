@@ -42,7 +42,7 @@ Rules only tighten downward: public method, then guest restrictions, then projec
 
 ## Namespaces
 
-Every skill, in every repository, is named `<namespace>` or `<namespace>-<name>`, in full words, never a shorthand like `wb-` (owner, 2026-11-14, sixth round). A namespace's base skill carries the name alone; a use that is invoked explicitly, or that must load on its own description, is a `<namespace>-<name>` skill in a flat folder beside it. Each namespace is owned by one repository, which alone holds its skills, so names stay unique across the tiers. The registry is the roadmap's [namespaces](../program.md#namespaces-owner-2026-11-14) table; this page doesn't copy it. `scripts/check.sh` keeps this repository's list in one constant that names the registry as its source.
+Every skill, in every repository, is named `<namespace>` or `<namespace>-<name>`, in full words, never a shorthand like `wb-` (owner, 2026-11-14, sixth round). A namespace's base skill carries the name alone; a use that is invoked explicitly, or that must load on its own description, is a `<namespace>-<name>` skill in a flat folder beside it. Each namespace is owned by one repository, which alone holds its skills, so names stay unique across the tiers. The [registry](../../namespaces.json) is machine-readable; [generated documentation](../../docs/namespaces.md) and all three validator projections are checked by `scripts/namespaces.py`.
 
 ## Composition
 
