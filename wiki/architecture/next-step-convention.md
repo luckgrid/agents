@@ -11,7 +11,7 @@ related: [AS-ARCH-SESSION-ROUTINE, AS-ARCH-WORKSPACE-COORDINATION, AS-STATE]
 
 # Next-step convention: Human next and Agent next
 
-**Proposal, not a change to any skill.** Goal `system-alignment` (TH-05 in Wiki Nest's threads register). The workspace skills keep their current text; the tracker migration's last stage (L5) updates them, and only after the owner accepts this page. It is portable: Luckgrid's tracker binding (Linear) and its adapter live in Tools' tracker adapter contract; nothing here depends on one tracker. Luckgrid's bindings: [tracker adapter](https://github.com/luckgrid/tools/blob/main/docs/contracts/tracker-adapter.md) and [board snapshot](https://github.com/luckgrid/tools/blob/main/wiki/seeds/board-snapshot.md), in a private repository whose links open for collaborators only.
+**Proposal, not a change to any skill.** Goal `system-alignment` (TH-05 in Wiki Nest's threads register). The workspace skills keep their current text; the tracker migration's last stage (L5) updates them after this page is accepted and landed. It is portable: Luckgrid's tracker binding (Linear) and its adapter live in Tools' tracker adapter contract; nothing here depends on one tracker. Luckgrid's bindings are proposed on Tools #4 (private; collaborator links only): [tracker adapter](https://github.com/luckgrid/tools/blob/docs/tracker-workflow-layer/docs/contracts/tracker-adapter.md) and [board snapshot](https://github.com/luckgrid/tools/blob/docs/tracker-workflow-layer/wiki/seeds/board-snapshot.md). Those paths are not on `main` until that companion PR lands; use the branch links or the PR until then.
 
 ## Why
 
@@ -82,16 +82,14 @@ Refs: <tracker key>
 Next-Actor: owner | agent | none
 ```
 
-`Refs:` links the tracker item (never a closing word such as `closes` or `fixes`). `Next-Actor:` is new: it lets a board read whose move a PR is from its head commit, without a model reading the PR thread. Commits are immutable, so the PR description stays the current truth; the trailer is a hint at that head and goes stale when a new commit lands.
+`Refs:` links the tracker item (never a closing word such as `closes` or `fixes`). `Next-Actor:` is **decided on trial** (owner, 2026-12-11): `owner | agent | none`, beside `Refs:`, so a board can read whose move a PR is from its head commit without a model reading the PR thread. Commits are immutable, so the PR description stays the current truth; the trailer is a hint at that head and goes stale when a new commit lands. End the trial only with a measured comparison against reading the PR description's blocks (see Open).
 
 ## Example
 
 ```markdown
 ## Human next
-- Kind: decision
-- Question: Does the board snapshot generator live in Tools, with the board view in Worker Interface?
-- Options: Tools generator + WI view; WI owns both; Linear views only
-- Recommendation: Tools generator + WI view: it is a reusable read-only utility, and the view is a projection
+- Kind: action
+- Question: Place read-only tracker and GitHub metadata keys in the approved vault for the first `board-snapshot` live run
 - Blocks: Agent next
 
 ## Agent next
@@ -99,10 +97,10 @@ Next-Actor: owner | agent | none
 - Scope: in: read-only GitHub and tracker reads, JSON and Markdown output; out: writes, scheduling
 - Acceptance: fixture tests pass; one live read-only run matches the views
 - Inputs: the seed at its merged SHA
-- Starts when: after the Human next above and the read-only keys
+- Starts when: after the Human next above
 ```
 
 ## Open
 
 - Whether the workspace skills' `pr` and `handoff` modes adopt the split directly, or through `frugal` `handoff` only (L5).
-- Whether `Next-Actor:` is worth a trailer, or the board reads the PR description's blocks instead.
+- When to end the `Next-Actor:` trial: after the board snapshot reads the trailer for a cycle, compare miss rate against reading the PR description's Human next / Agent next blocks; keep or drop by that evidence.

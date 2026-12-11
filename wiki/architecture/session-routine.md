@@ -11,7 +11,7 @@ related: [AS-ARCH-NEXT-STEP, AS-ARCH-WORKSPACE-COORDINATION, AS-STATE]
 
 # Session start and stop routine
 
-**Proposal, not a change to any skill.** Goal `system-alignment` (TH-05). It assumes the tracker migration and a board snapshot (both proposed in Tools: the tracker adapter contract and the board snapshot seed). Luckgrid's bindings: [tracker adapter](https://github.com/luckgrid/tools/blob/main/docs/contracts/tracker-adapter.md) and [board snapshot](https://github.com/luckgrid/tools/blob/main/wiki/seeds/board-snapshot.md), in a private repository whose links open for collaborators only. Until those exist, the fallbacks below apply. The `workspace-handoff` `kickoff` and `resume` modes and `frugal` `context` and `handoff` stay in force; this page orders them and sets limits.
+**Proposal, not a change to any skill.** Goal `system-alignment` (TH-05). It assumes the tracker migration and a board snapshot (both proposed in Tools #4: the tracker adapter contract and the board snapshot seed). Luckgrid's bindings (private; collaborator links only): [tracker adapter](https://github.com/luckgrid/tools/blob/docs/tracker-workflow-layer/docs/contracts/tracker-adapter.md) and [board snapshot](https://github.com/luckgrid/tools/blob/docs/tracker-workflow-layer/wiki/seeds/board-snapshot.md). Those paths are not on `main` until Tools #4 lands; use the branch links or the PR until then. Until the snapshot exists, the fallbacks below apply. The `workspace-handoff` `kickoff` and `resume` modes and `frugal` `context` and `handoff` stay in force; this page orders them and sets limits.
 
 ## Start: read, in this order, and stop when you can act
 
