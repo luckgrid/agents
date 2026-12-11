@@ -18,7 +18,7 @@ fn fixtures_list() -> Vec<(String, Option<&'static str>)> {
     vec![
         ("fixture".into(), None),
         ("fixture-no-skill-md".into(), Some("no SKILL.md")),
-        ("fixture-no-credits".into(), Some("no CREDITS.md")),
+        ("fixture-no-readme".into(), Some("no README.md")),
         (
             "fixture-no-front-matter".into(),
             Some("no front matter between --- lines"),
@@ -213,6 +213,14 @@ pub fn self_test(root: &Path) -> i32 {
         dest
     };
 
+    {
+        let d = copy_case("legacy-entrypoint");
+        fs::rename(d.join("README.md"), d.join("CREDITS.md")).unwrap();
+        let (e, w) = check_skill(&d, Some(fixture_ns), root);
+        expect("legacy-entrypoint-local", e, w, Some("no README.md"), None);
+        let (e, w, _) = check_folder(d.parent().unwrap(), Some(fixture_ns), false, true, root, root);
+        expect("legacy-entrypoint-external", e, w, None, None);
+    }
     {
         let d = copy_case("symlink-inside");
         let _ = symlink("check.md", d.join("references").join("link.md"));

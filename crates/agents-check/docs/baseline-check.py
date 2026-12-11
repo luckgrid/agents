@@ -249,7 +249,7 @@ def tables(lines):
     return found
 
 
-def check_skill(folder, namespaces):
+def check_skill(folder, namespaces, allow_legacy=False):
     """Errors and warnings for one skill folder."""
     errors, warnings = [], []
     rel = shown(folder)
@@ -266,8 +266,8 @@ def check_skill(folder, namespaces):
     if not skill.is_file() or skill.is_symlink():
         errors.append(f"{rel}: no SKILL.md")
         return errors, warnings
-    if not (folder / "CREDITS.md").is_file():
-        errors.append(f"{rel}: no CREDITS.md")
+    if not (folder / "README.md").is_file() and not (allow_legacy and (folder / "CREDITS.md").is_file()):
+        errors.append(f"{rel}: no README.md")
 
     text = read_text(skill, errors)
     if text is None:
@@ -378,7 +378,7 @@ def check_folder(folder, namespaces, root_checks, required, root):
         return errors, warnings, count
     for child in sorted(folder.iterdir()):
         if child.is_symlink() or child.is_dir():
-            e, w = check_skill(child, namespaces)
+            e, w = check_skill(child, namespaces, allow_legacy=not root_checks)
             errors += e
             warnings += w
             count += 1
@@ -390,7 +390,7 @@ def check_folder(folder, namespaces, root_checks, required, root):
 FIXTURES = {
     "fixture": None,
     "fixture-no-skill-md": "no SKILL.md",
-    "fixture-no-credits": "no CREDITS.md",
+    "fixture-no-readme": "no README.md",
     "fixture-no-front-matter": "no front matter between --- lines",
     "fixture-bad-front-matter-line": "front matter line is not a `key: value` field",
     "fixture-duplicate-field": "field 'license' given twice",
@@ -452,6 +452,10 @@ def self_test():
             dest = pathlib.Path(tmp, case, "skills", "fixture")
             shutil.copytree(valid, dest)
             return dest
+        d = copy("legacy-entrypoint")
+        (d / "README.md").rename(d / "CREDITS.md")
+        expect("legacy-entrypoint-local", check_skill(d, ("fixture",)), "no README.md")
+        expect("legacy-entrypoint-external", check_folder(d.parent, ("fixture",), False, True, ROOT), None)
         d = copy("symlink-inside")
         os.symlink("check.md", d / "references" / "link.md")
         expect("symlink-inside", check_skill(d, ("fixture",)), "symlink in a skill folder")

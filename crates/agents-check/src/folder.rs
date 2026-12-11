@@ -1,6 +1,6 @@
 //! Skills-folder validation and root leftover checks.
 
-use crate::skill::check_skill;
+use crate::skill::check_skill_with_legacy;
 use crate::util::{
     env_without_git_prefix, lexists, run_command_timeout_60s, shown,
 };
@@ -158,7 +158,7 @@ pub fn check_folder(
             .map(|m| m.file_type().is_symlink())
             .unwrap_or(false);
         if is_symlink || child.is_dir() {
-            let (e, w) = check_skill(&child, namespaces, display_root);
+            let (e, w) = check_skill_with_legacy(&child, namespaces, display_root, !root_checks);
             errors.extend(e);
             warnings.extend(w);
             count += 1;

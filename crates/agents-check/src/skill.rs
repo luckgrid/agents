@@ -15,6 +15,16 @@ pub fn check_skill(
     namespaces: Option<&[&str]>,
     root: &Path,
 ) -> (Vec<String>, Vec<String>) {
+    check_skill_with_legacy(folder, namespaces, root, false)
+}
+
+/// Explicit external folders retain compatibility with legacy credits files.
+pub(crate) fn check_skill_with_legacy(
+    folder: &Path,
+    namespaces: Option<&[&str]>,
+    root: &Path,
+    allow_legacy: bool,
+) -> (Vec<String>, Vec<String>) {
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
     let rel = shown(folder, root);
@@ -39,8 +49,10 @@ pub fn check_skill(
         errors.push(format!("{rel}: no SKILL.md"));
         return (errors, warnings);
     }
-    if !folder.join("CREDITS.md").is_file() {
-        errors.push(format!("{rel}: no CREDITS.md"));
+    if !(folder.join("README.md").is_file()
+        || (allow_legacy && folder.join("CREDITS.md").is_file()))
+    {
+        errors.push(format!("{rel}: no README.md"));
     }
 
     let text = match read_text(&skill, root, &mut errors) {
