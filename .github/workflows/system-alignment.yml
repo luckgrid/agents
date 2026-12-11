@@ -48,10 +48,12 @@ jobs:
           ./target/debug/agents-check --budget
 
       - name: Validator parity
-        run: ./scripts/ag1-compare.sh
+        run: |
+          ./scripts/ag1-compare.sh
+          ./scripts/ag1-compare.sh --self-test
 
       - name: Markdown lint
-        run: rumdl check wiki skills README.md crates/agents-check/README.md
+        run: rumdl check wiki skills docs README.md crates/agents-check/README.md
 
       - name: Rust formatting and Clippy (informational)
         if: always()
