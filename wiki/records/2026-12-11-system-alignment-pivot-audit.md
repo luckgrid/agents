@@ -44,7 +44,7 @@ TH-45: infrastructure and system-wide goals before individual products, apps and
 
 | ID | Severity | Finding | Disposition |
 | --- | --- | --- | --- |
-| AS-R05 | minor | STATE still described `#43` as unmerged while `frugal` is on `main` | Fixed in this change |
+| AS-R05 | minor | STATE still described `#43` as unmerged while `frugal` is on `main` | Fix in a follow-up STATE edit on this branch |
 | AS-R06 | nit | Product modules M6/M9 would compete with system-alignment focus | Mark paused until TH-62 promotes |
 
 ## Owner questions
