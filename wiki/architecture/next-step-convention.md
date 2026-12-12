@@ -5,13 +5,13 @@ title: Next-step convention: Human next and Agent next
 summary: "Proposed: every open work item states its next step as two separate blocks, Human next (an owner action or decision, with the question and a recommendation) and Agent next (the kickoff, scope and acceptance), carried the same way in the tracker template, a label and PR and commit text."
 status: proposed
 created: 2026-12-11
-updated: 2026-12-11
+updated: 2026-12-12
 related: [AS-ARCH-SESSION-ROUTINE, AS-ARCH-WORKSPACE-COORDINATION, AS-STATE]
 ---
 
 # Next-step convention: Human next and Agent next
 
-**Proposal, not a change to any skill.** Goal `system-alignment` (TH-05 in Wiki Nest's threads register). The workspace skills keep their current text; the tracker migration's last stage (L5) updates them after this page is accepted and landed. It is portable: Luckgrid's tracker binding (Linear) and its adapter live in Tools' tracker adapter contract; nothing here depends on one tracker. Luckgrid's bindings are proposed on Tools #4 (private; collaborator links only): [tracker adapter](https://github.com/luckgrid/tools/blob/docs/tracker-workflow-layer/docs/contracts/tracker-adapter.md) and [board snapshot](https://github.com/luckgrid/tools/blob/docs/tracker-workflow-layer/wiki/seeds/board-snapshot.md). Those paths are not on `main` until that companion PR lands; use the branch links or the PR until then.
+**Proposal, not a change to any skill.** Goal `system-alignment` (TH-05 in Wiki Nest's threads register). The workspace skills keep their current text; the tracker migration's last stage (L5) updates them after this page is accepted and landed. It is portable: Luckgrid's tracker binding (Linear) and its adapter live in Tools' tracker adapter contract; nothing here depends on one tracker. Luckgrid's bindings are proposed on Tools #4 (private; collaborator links only), pinned to Tools head `98840c9afe4226b1345532023e8b9a90c138c3de4eba88d8d7c04927ce2cdd69`: [tracker adapter](https://github.com/luckgrid/tools/blob/98840c9afe4226b1345532023e8b9a90c138c3de4eba88d8d7c04927ce2cdd69/docs/contracts/tracker-adapter.md) and [board snapshot](https://github.com/luckgrid/tools/blob/98840c9afe4226b1345532023e8b9a90c138c3de4eba88d8d7c04927ce2cdd69/wiki/seeds/board-snapshot.md). After Tools #4 lands, prefer `main` paths; until then use these commit pins (not branch links).
 
 ## Why
 

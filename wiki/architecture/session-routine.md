@@ -5,13 +5,13 @@ title: Session start and stop routine
 summary: "Proposed: what a session reads at start, what it writes back at stop, and what it must not re-derive, with a read budget, so a session costs few tokens once work is tracked in a tracker and a board snapshot exists."
 status: proposed
 created: 2026-12-11
-updated: 2026-12-11
+updated: 2026-12-12
 related: [AS-ARCH-NEXT-STEP, AS-ARCH-WORKSPACE-COORDINATION, AS-STATE]
 ---
 
 # Session start and stop routine
 
-**Proposal, not a change to any skill.** Goal `system-alignment` (TH-05). It assumes the tracker migration and a board snapshot (both proposed in Tools #4: the tracker adapter contract and the board snapshot seed). Luckgrid's bindings (private; collaborator links only): [tracker adapter](https://github.com/luckgrid/tools/blob/docs/tracker-workflow-layer/docs/contracts/tracker-adapter.md) and [board snapshot](https://github.com/luckgrid/tools/blob/docs/tracker-workflow-layer/wiki/seeds/board-snapshot.md). Those paths are not on `main` until Tools #4 lands; use the branch links or the PR until then. Until the snapshot exists, the fallbacks below apply. The `workspace-handoff` `kickoff` and `resume` modes and `frugal` `context` and `handoff` stay in force; this page orders them and sets limits.
+**Proposal, not a change to any skill.** Goal `system-alignment` (TH-05). It assumes the tracker migration and a board snapshot (both proposed in Tools #4: the tracker adapter contract and the board snapshot seed). Luckgrid's bindings (private; collaborator links only), pinned to Tools head `98840c9afe4226b1345532023e8b9a90c138c3de4eba88d8d7c04927ce2cdd69`: [tracker adapter](https://github.com/luckgrid/tools/blob/98840c9afe4226b1345532023e8b9a90c138c3de4eba88d8d7c04927ce2cdd69/docs/contracts/tracker-adapter.md) and [board snapshot](https://github.com/luckgrid/tools/blob/98840c9afe4226b1345532023e8b9a90c138c3de4eba88d8d7c04927ce2cdd69/wiki/seeds/board-snapshot.md). After Tools #4 lands, prefer `main` paths; until then use these commit pins (not branch links). Until the snapshot exists, the fallbacks below apply. The `workspace-handoff` `kickoff` and `resume` modes and `frugal` `context` and `handoff` stay in force; this page orders them and sets limits.
 
 ## Start: read, in this order, and stop when you can act
 
