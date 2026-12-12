@@ -14,3 +14,5 @@ Standing descriptions and clearly marked proposals for how this repository works
 - [Conduct and session migration](conduct-session-migration.md): proposed P4/P5a mapping from orchestration/workspace consumers to portable conduct and the session-view family; Herdr compatibility; Kitty/Herdr Core as future references only.
 - [Council phase two](council-phase-two.md): proposed P7 deliberation and bounded decisions after M5 grill acceptance; not part of the grill delivery.
 - [Writing System and portable writing capabilities](writing-system.md): proposed writing methods, profile composition, brand boundaries, and P8–P10 evidence gates; no workspace or runtime admission.
+- [Next-step convention](next-step-convention.md): proposed split of every open item's next step into Human next (owner action or decision, with a recommendation) and Agent next (kickoff, scope, acceptance), and how a tracker template, the `owner-step` label and commit trailers carry it (TH-05).
+- [Session start and stop routine](session-routine.md): proposed read order and budget at start, the single write-back at stop, and what a session must not re-derive (TH-05).
