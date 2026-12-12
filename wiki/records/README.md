@@ -2,6 +2,7 @@
 
 Dated episodes, named for the date their first content happened. Where the repository stands now is [STATE](STATE.md).
 
+- [2026-12-11-portable-agent-capabilities.md](2026-12-11-portable-agent-capabilities.md): portable methods, optional adapters, session continuity, discovery and resource-aware workflows (proposed).
 - [STATE.md](STATE.md): where this repository stands, what is open, and the decisions in force.
 - [2026-12-11-system-alignment-pivot-audit.md](2026-12-11-system-alignment-pivot-audit.md): TH-45 focus-pivot audit (Site System #18 form).
 - [decisions/](decisions/README.md): numbered decision records, starting with AS-ADR-0001, the agents monorepo.
