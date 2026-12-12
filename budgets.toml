@@ -40,3 +40,8 @@ warn = 16384
 [[entry]]
 path = "wiki/records/README.md"
 warn = 8192
+
+[[entry]]
+path = "docs/README.md"
+warn = 6144
+fail = 8192

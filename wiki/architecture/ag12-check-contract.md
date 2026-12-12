@@ -74,7 +74,7 @@ Default skills invocation: skill schema failures **fail** the run (aligned with 
 ### Inputs
 
 - Skill folder as the install root (after pin: the copied skill folder; before pin: repository `skills/<module>/`).
-- Paths named from the router mode table (`references/<mode>.md`), `CREDITS.md` when present, and any relative links inside those Markdown files that stay under the skill folder.
+- Paths named from the router mode table (`references/<mode>.md`), `README.md` when present, and any relative links inside those Markdown files that stay under the skill folder.
 
 ### Known rules (adopted here without P11)
 
@@ -82,7 +82,7 @@ Default skills invocation: skill schema failures **fail** the run (aligned with 
 | --- | --- | --- |
 | Mode reference exists | Mode table target resolves to a file under `references/` | Missing file |
 | No escape | Resolved path stays inside the skill folder after normalization | `..`, symlink escape or absolute path outside the folder |
-| CREDITS present when required by module policy | File exists if the module shape requires it | Missing where required |
+| README present when required by module policy | File exists if the module shape requires it | Missing where required |
 
 ### Minimum fixtures
 

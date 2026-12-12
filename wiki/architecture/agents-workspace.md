@@ -18,7 +18,7 @@ The [decision](../records/decisions/0001-agents-monorepo.md) records what the ow
 
 | Location | Holds | Boundary |
 | --- | --- | --- |
-| `skills/` (root, as today) | The skills package: one module per folder, `skills/<name>/SKILL.md`, with `references/` and `CREDITS.md` ([module shape](../program.md#the-module-shape)) | The skills CLI finds it without a deep search. No Cargo or Moon needed to read or install it |
+| `skills/` (root, as today) | The skills package: one module per folder, `skills/<name>/SKILL.md`, with `references/` and `README.md` ([module shape](../program.md#the-module-shape)) | The skills CLI finds it without a deep search. No Cargo or Moon needed to read or install it |
 | `configs/<harness>/` | Public defaults for one harness, in its own file formats: a user-level instructions file first (AG2), generic settings and a sandbox baseline later (AG3) | No secrets, hostnames or personal paths. A README per harness lists the supported keys, which ones are policy keys, and the evidence for each |
 | `crates/` | From AG1: the validator that replaces `scripts/check.sh`; a composer only if AG2 or AG3 needs one | A Cargo workspace with its own lockfile; Moon runs its tasks |
 | `.moon/`, `.prototools` | From AG1: tasks and tool pins | Needs Moon's guest admission extended to this repository (GW-ADR-0016 covers Workstation only) |
@@ -28,7 +28,7 @@ A directory is created when it has content, not ahead of time. Not planned:
 
 - **`providers/` and `adapters/`.** What a provider supports is recorded in the harness README that uses it, with evidence. A separate description package would copy native state that goes stale.
 - **Session backends** (herdr, tmux, TUIOS). Their settings belong to Workbench, behind its adapter contract (WS-ADR-0004 decision 9); the [`orchestration`](../program.md#m3-orchestration) module describes portable coordination and maps supported environments.
-- **A `tools/` package.** A reusable tool gets its own directory when one exists. A module that needs a tool checks for it and never installs it.
+- **A `tools/` package.** Shared generic tools are proposed for the independently owned Tools workspace; keep Agents-specific validation here (see [integration plan](../../docs/shared-tool-integration.md)). A module that needs a tool checks for it and never installs it.
 
 ## Who interprets which configuration
 

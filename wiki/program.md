@@ -122,11 +122,13 @@ Follow D5/D6 and the existing dependency-driven planning IDs. The [Writing Syste
 | P9 | P1 overlap audit, bounded generic writing candidate, two real consumer demonstrations (wiki and workspace handoff), exact-head qualification and review. No private profile or historical conformity claim without evidence |
 | P10 | Explicit selectable wiki profiles after P8 and relevant P9 contracts; preserve default behavior until reviewed migration and tests |
 
-Use the [operator handoff](../assets/writing-system/2026-12-04/operator-handoff.md) and non-installed [method outline](../assets/writing-system/2026-12-04/write-candidate.md). Keep P11 separate; no additional namespace registration until the first actual skill. A future Writing System workspace may graduate applied resources only when evidence supports it.
+Use the [operator handoff](https://github.com/luckgrid/agents/blob/04710f9059c44b36268353f36956030547ec47b4/assets/writing-system/2026-12-04/operator-handoff.md) and non-installed [method outline](https://github.com/luckgrid/agents/blob/04710f9059c44b36268353f36956030547ec47b4/assets/writing-system/2026-12-04/write-candidate.md). Keep P11 separate; no additional namespace registration until the first actual skill. A future Writing System workspace may graduate applied resources only when evidence supports it.
 
-The [December 5 layered-processing addendum](../assets/writing-system/2026-12-04/layered-processing-and-model-allocation.md) proposes typed evidence and brief representations, bounded decision models, cost-aware routing and profile-aware composition. Treat these as model-agnostic research and fixture candidates for P9, with a possible M8 Frugal connection, not new prerequisites or an admitted runtime. Preserve the completed Deep Research article separately after original export and public-disclosure review; intake remains pending.
+The [December 5 layered-processing addendum](https://github.com/luckgrid/agents/blob/04710f9059c44b36268353f36956030547ec47b4/assets/writing-system/2026-12-04/layered-processing-and-model-allocation.md) proposes typed evidence and brief representations, bounded decision models, cost-aware routing and profile-aware composition. Treat these as model-agnostic research and fixture candidates for P9, with a possible M8 Frugal connection, not new prerequisites or an admitted runtime. Preserve the completed Deep Research article separately after original export and public-disclosure review; intake remains pending.
 
 ## The module shape
+
+Current conventions are in [module documentation](../docs/skill-modules.md). The M0 and project-specific historical descriptions below retain their original terminology.
 
 Every module follows the [Agent Skills format](https://agentskills.io/specification) and its progressive disclosure: the name and description load at startup, the whole `SKILL.md` loads when the skill is activated, and files under `references/` load only when a task needs them. The specification says to keep `SKILL.md` under 500 lines and file references one level deep.
 
@@ -134,11 +136,11 @@ Every module follows the [Agent Skills format](https://agentskills.io/specificat
 skills/<module>/
 ├── SKILL.md        when to use it, its modes, its hard rules, and which reference to read for each mode
 ├── references/     one focused file per mode or workflow, loaded on demand
-└── CREDITS.md      what the module learned from where: repository, commit, licence, ideas taken
+└── README.md       entry point and credits: repository, commit, licence, ideas taken
 ```
 
 - `SKILL.md` is a router: short, always correct, and enough on its own for the module's hard rules.
-- `CREDITS.md` names ideas, never copied text. Sources with no licence, a share-alike licence (CC-BY-SA-4.0), a source-available licence (Elastic 2.0) or proprietary terms are read for ideas only, as every source is under the owner's choice.
+- `README.md` has a Credits section for ideas, never copied text. Sources with no licence, a share-alike licence (CC-BY-SA-4.0), a source-available licence (Elastic 2.0) or proprietary terms are read for ideas only, as every source is under the owner's choice.
 - A module that needs a tool says so in `compatibility`, checks that the tool is installed, and never installs it.
 - The public repository's rules still hold: no hostnames, account names, emails, IPs, keys or tokens.
 
@@ -159,21 +161,7 @@ skills/<module>/
 
 ### Namespaces (owner, 2026-11-14)
 
-The registry: each namespace, the repository that owns it, and its tier. A new namespace is added here first, in the same PR as its first skill.
-
-| Namespace | Owner | Tier | Roadmap |
-| --- | --- | --- | --- |
-| `council` | luckgrid/agents | public | [M2](#m2-council) |
-| `orchestration` | luckgrid/agents | public | [M3](#m3-orchestration) |
-| `wiki` | luckgrid/agents | public | [M4](#m4-wiki) |
-| `workspace` | luckgrid/agents | public | [M10](#m10-workspace) |
-| `grill` | luckgrid/agents | public | [M5](#m5-grill) |
-| `design-system` | luckgrid/agents | public | [M6](#m6-design-system) |
-| `frugal` | luckgrid/agents | public | [M8](#m8-frugal) |
-| `triage` | luckgrid/agents | public | [M9](#m9-triage) |
-| `workbench` | luckgrid/workstation (private) | Workbench | [M1](#m1-workbench); `workbench-guest-rules` and `workbench-herdr` from M0's companion |
-| `site-system` | luckgrid/site-system (private) | project | [M7](#m7-site-system-a-project-skill-in-site-system), done |
-| `workstation` | luckgrid/workstation (private) | project | Project skill in that repository; guest-wide Workbench rules stay under `workbench` |
+The current registry is [machine-readable](../namespaces.json) with [generated documentation](../docs/namespaces.md). The original anchor is retained for historical links. Registry changes follow the owning skill's first delivery; no new reservation is made here.
 
 ## M0: the module foundation
 
@@ -350,7 +338,7 @@ It never files, pushes, tags or publishes; in the guest, `workbench` says who do
 
 ## Each module's done-when
 
-- `SKILL.md`, its references and `CREDITS.md`; `check.sh` passes;
+- `SKILL.md`, its references and `README.md`; `check.sh` passes;
 - the owner sees it listed in Claude Code and Codex in the guest, once U16 installs it;
 - an independent review by a different model, with each finding dispositioned;
 - a record of the module, its review rounds and the owner's decisions.

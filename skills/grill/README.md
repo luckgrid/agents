@@ -1,4 +1,8 @@
-# Credits
+# grill
+
+Resolve ambiguity through structured questioning and explicit choices. Start with [SKILL.md](SKILL.md) for the router, rules and mode references.
+
+## Credits
 
 Written in Luckgrid's own words. Ideas only; no upstream text copied.
 
