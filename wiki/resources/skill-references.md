@@ -11,7 +11,7 @@ related: [AS-PROGRAM, AS-REC-2026-11-16-WORKSPACE-SKILLS, AS-REC-2026-11-12-SKIL
 
 # Skill references
 
-The list the owner asked for on 2026-11-12: useful skills to learn from, and which module each feeds. Nothing here is installed or copied. Every module is written in Luckgrid's own words, and its `CREDITS.md` names the entries it learned from ([roadmap](../program.md#the-direction-owner-2026-11-12)).
+The list the owner asked for on 2026-11-12: useful skills to learn from, and which module each feeds. Nothing here is installed or copied. Every module is written in Luckgrid's own words, and its `README.md` Credits section names the entries it learned from ([roadmap](../program.md#the-direction-owner-2026-11-12)).
 
 **Commit** is the commit read on 2026-11-12 (a shallow clone, read and not run), unless the entry says otherwise. **Licence** is the repository's licence file. A source with no licence, a share-alike licence, a source-available licence or proprietary terms is marked; under the owner's choice every source is used for ideas only, so the marks matter only if that choice changes.
 

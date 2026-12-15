@@ -1,8 +1,8 @@
 # agents wiki
 
-Start with the repository's root `README.md`: it is the entry point and holds the rules. This wiki holds the details: how the repository works and why, where it stands, what comes next, and the records behind it.
+Start with the repository's root `README.md`: it is the entry point; [module documentation](../docs/skill-modules.md) holds the authoring rules. This wiki holds the details: how the repository works and why, where it stands, what comes next, and the records behind it.
 
-It follows Luckgrid's shared wiki template, the wiki structure kept in luckgrid/wiki-nest (`wiki-structure.md`, private), with IDs prefixed `AS-`. The decisions that bind how the Workbench guest installs these skills are not made here: they are Groundwork's [GW-ADR-0014](https://github.com/luckgrid/workstation/blob/main/wiki/groundwork/records/decisions/0014-shared-skills-and-agent-workflows.md) (proposed) and Workbench's [agent workflows](https://github.com/luckgrid/workstation/blob/main/wiki/workbench/agent-workflows.md), both in luckgrid/workstation, which is still in development and private for now (see the root README's note).
+It follows Luckgrid's shared wiki template, the wiki structure kept in luckgrid/wiki-nest (`wiki-structure.md`, private), with IDs prefixed `AS-`. The decisions that bind how the Workbench guest installs these skills are not made here: they are Groundwork's [GW-ADR-0014](https://github.com/luckgrid/workstation/blob/main/wiki/groundwork/records/decisions/0014-shared-skills-and-agent-workflows.md) (proposed) and Workbench's [agent workflows](https://github.com/luckgrid/workstation/blob/main/wiki/workbench/agent-workflows.md), both in luckgrid/workstation, which is still in development and private for now.
 
 ## Reading order
 
@@ -20,7 +20,7 @@ It follows Luckgrid's shared wiki template, the wiki structure kept in luckgrid/
 | --- | --- |
 | Why this workspace expands, what the owner decided, and what remains independent | [Agents monorepo decision](records/decisions/0001-agents-monorepo.md) |
 | Shared configuration-source direction and historical knowledge dispositions | Workstation's current wiki, then the [agents-specific design](architecture/agents-workspace.md) and [lineage](resources/agents-knowledge-lineage.md) |
-| The rules for working in this repository (no secrets, how to write a module, licences) | the root `README.md` |
+| The rules for working in this repository (no secrets, how to write a module, licences) | [Module conventions](../docs/skill-modules.md) and the root `README.md` |
 | Whether and how the Workbench guest installs skills | Groundwork's GW-ADR-0014, then Workbench's daily use for U16 (Workstation) |
 | The review-and-remediate workflow these skills serve (step F1 onwards) | Workbench's agent workflows (Workstation) |
 | What a module holds, the tiers and namespaces, and what the check proves | [architecture/skill-sources.md](architecture/skill-sources.md) |

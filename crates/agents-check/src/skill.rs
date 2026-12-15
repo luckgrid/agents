@@ -39,8 +39,8 @@ pub fn check_skill(
         errors.push(format!("{rel}: no SKILL.md"));
         return (errors, warnings);
     }
-    if !folder.join("CREDITS.md").is_file() {
-        errors.push(format!("{rel}: no CREDITS.md"));
+    if !folder.join("README.md").is_file() {
+        errors.push(format!("{rel}: no README.md"));
     }
 
     let text = match read_text(&skill, root, &mut errors) {

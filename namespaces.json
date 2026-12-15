@@ -1,0 +1,82 @@
+{
+  "schema": 1,
+  "namespaces": [
+    {
+      "name": "council",
+      "owner": "luckgrid/agents",
+      "tier": "public",
+      "lineage": "M2",
+      "status": "source"
+    },
+    {
+      "name": "orchestration",
+      "owner": "luckgrid/agents",
+      "tier": "public",
+      "lineage": "M3",
+      "status": "source"
+    },
+    {
+      "name": "wiki",
+      "owner": "luckgrid/agents",
+      "tier": "public",
+      "lineage": "M4",
+      "status": "source"
+    },
+    {
+      "name": "workspace",
+      "owner": "luckgrid/agents",
+      "tier": "public",
+      "lineage": "M10",
+      "status": "source"
+    },
+    {
+      "name": "grill",
+      "owner": "luckgrid/agents",
+      "tier": "public",
+      "lineage": "M5",
+      "status": "source"
+    },
+    {
+      "name": "design-system",
+      "owner": "luckgrid/agents",
+      "tier": "public",
+      "lineage": "M6",
+      "status": "reserved"
+    },
+    {
+      "name": "frugal",
+      "owner": "luckgrid/agents",
+      "tier": "public",
+      "lineage": "M8",
+      "status": "source"
+    },
+    {
+      "name": "triage",
+      "owner": "luckgrid/agents",
+      "tier": "public",
+      "lineage": "M9",
+      "status": "reserved"
+    },
+    {
+      "name": "workbench",
+      "owner": "luckgrid/workstation",
+      "tier": "environment",
+      "lineage": "M1",
+      "status": "source"
+    },
+    {
+      "name": "site-system",
+      "owner": "luckgrid/site-system",
+      "tier": "project",
+      "lineage": "M7",
+      "status": "source"
+    },
+    {
+      "name": "workstation",
+      "owner": "luckgrid/workstation",
+      "tier": "project",
+      "lineage": "project",
+      "status": "source"
+    }
+  ]
+}

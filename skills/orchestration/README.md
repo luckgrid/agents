@@ -1,4 +1,8 @@
-# Credits
+# orchestration
+
+Coordinate work, dispatch and supported session backends. Start with [SKILL.md](SKILL.md) for the router, rules and mode references.
+
+## Credits
 
 Written in Luckgrid's own words. Ideas and observed capabilities only; no
 upstream text copied.

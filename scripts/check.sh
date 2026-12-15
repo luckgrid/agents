@@ -13,8 +13,7 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 exec python3 -I - "$root" "$@" <<'PY'
 import os, pathlib, re, shutil, stat, subprocess, sys, tempfile, urllib.parse
 
-# This repository's namespaces. Source: the namespaces registry in
-# wiki/program.md (owner, 2026-11-14); change both together.
+# Generated from namespaces.json by scripts/namespaces.py.
 NAMESPACES = ("council", "orchestration", "wiki", "workspace", "grill", "design-system", "frugal", "triage")
 # The fields the Agent Skills specification lists for SKILL.md's front matter.
 FIELDS = {"name", "description", "license", "compatibility", "metadata", "allowed-tools"}
@@ -278,8 +277,8 @@ def check_skill(folder, namespaces):
     if not skill.is_file() or skill.is_symlink():
         errors.append(f"{rel}: no SKILL.md")
         return errors, warnings
-    if not (folder / "CREDITS.md").is_file():
-        errors.append(f"{rel}: no CREDITS.md")
+    if not (folder / "README.md").is_file():
+        errors.append(f"{rel}: no README.md")
 
     text = read_text(skill, errors)
     if text is None:
@@ -452,7 +451,7 @@ def check_folder(folder, namespaces, root_checks, required, root):
 FIXTURES = {
     "fixture": None,
     "fixture-no-skill-md": "no SKILL.md",
-    "fixture-no-credits": "no CREDITS.md",
+    "fixture-no-readme": "no README.md",
     "fixture-no-front-matter": "no front matter between --- lines",
     "fixture-bad-front-matter-line": "front matter line is not a `key: value` field",
     "fixture-duplicate-field": "field 'license' given twice",
@@ -514,6 +513,10 @@ def self_test():
             dest = pathlib.Path(tmp, case, "skills", "fixture")
             shutil.copytree(valid, dest)
             return dest
+        d = copy("legacy-entrypoint")
+        (d / "README.md").rename(d / "CREDITS.md")
+        expect("legacy-entrypoint-local", check_skill(d, ("fixture",)), "no README.md")
+        expect("legacy-entrypoint-external", check_folder(d.parent, ("fixture",), False, True, ROOT), "no README.md")
         d = copy("symlink-inside")
         os.symlink("check.md", d / "references" / "link.md")
         expect("symlink-inside", check_skill(d, ("fixture",)), "symlink in a skill folder")

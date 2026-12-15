@@ -1,5 +1,5 @@
 ---
-name: fixture-no-credits
+name: fixture-no-readme
 description: A module for scripts/check.sh --self-test, not a real skill. Nothing installs it.
 license: Apache-2.0
 compatibility: Any harness that reads Agent Skills.

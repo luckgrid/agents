@@ -4,6 +4,7 @@ use regex::Regex;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
+// Generated from namespaces.json by scripts/namespaces.py.
 pub const NAMESPACES: &[&str] = &[
     "council",
     "orchestration",

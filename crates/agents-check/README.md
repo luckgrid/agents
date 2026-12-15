@@ -42,3 +42,7 @@ tightening rule) and run the same binary.
 
 **Not measured, by design** (matching the module check): regular files directly
 in the skills folder, and non-Markdown files in a `references` folder.
+
+## Skill entry point
+
+All validated folders, including explicit external folders, require `README.md` beside `SKILL.md`. All validator engines share this rule; the self-test covers rejection of legacy-only entrypoints in both routes.

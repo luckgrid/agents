@@ -1,4 +1,8 @@
-# Credits
+# wiki
+
+Organize, query and maintain knowledge under local governance. Start with [SKILL.md](SKILL.md) for the router, rules and mode references.
+
+## Credits
 
 This module is written in Luckgrid's own words and takes ideas only from the
 sources below. No source text is copied.
