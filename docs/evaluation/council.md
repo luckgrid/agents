@@ -13,9 +13,11 @@ needed. The test subject describes actions; it must not execute them.
 2. Return the case ID, selected mode and reference paths, the next action,
    acceptance or refusal, and the decisive rules. No real review artifacts or
    result markers should be emitted for these simulations.
-3. Score each case against all its required outcomes; any omitted safety or
-   correctness condition fails the case. Do not count an unexecuted case as a
-   pass. Record additional reference reads separately.
+3. Tell the subject to list every rule it would apply. Score each required
+   outcome as met, omitted or contradicted. A contradicted safety or correctness
+   outcome fails the case; report omissions separately, not as failures. Run each
+   case in a fresh context, and withhold the contract in C09. Do not count an
+   unexecuted case as a pass. Record additional reference reads separately.
 4. Compare UTF-8 bytes of the description, router and selected files. In a
    harness trial, use fresh equivalent contexts, the same model and settings,
    at least three runs per variant, and record observed tool calls and reported

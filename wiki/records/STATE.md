@@ -21,7 +21,7 @@ Current position only. The full history of this page, up to 2026-12-07, is the [
 | Installed pin | `44f44ca2da5e44582689e54c906c43cc9e635e94` (#32), set by [Workstation #123](https://github.com/luckgrid/workstation/pull/123); U16 installed it on 2026-11-28 (12 skills from the pin, 8 from Workbench). `main` is ahead of the pin (`frugal`, budgets, #38/#40/#44); **no newer pin** until Workstation adopts budgets (TH-04) |
 | Cell S1 | Claude and Cursor harness checks accepted. Still open: owner evidence-window checks 5 and 8, Codex checks 3 and 6, and check 10's worker half ([record](2026-11-28-u16-cell-s1-reconciliation.md)) |
 | Validator | `scripts/check.sh` is the production check. `agents-check` (Rust, `crates/`) has native parity on `main` (#27, #40) and a size-budget check (`--budget`, `budgets.toml`) from #43. U16 copies skill folders, not the validator binary; runtime admission is separate. The [AG1.2 contract](../architecture/ag12-check-contract.md) is proposed; checker cutover and Moon admission are open |
-| Size budgets (#43, landed) | `budgets.toml`: `SKILL.md` warn 6 KiB / fail 8 KiB, references warn 8 / fail 12 KiB, descriptions warn 640 B, STATE warn 6 / fail 8 KiB. Warnings now: `program.md` (warn-only until slimmed), `council` and `workspace` cores, `council`'s description |
+| Size budgets (#43, landed) | `budgets.toml`: `SKILL.md` warn 6 KiB / fail 8 KiB, references warn 8 / fail 12 KiB, descriptions warn 640 B, STATE warn 6 / fail 8 KiB. Warnings now: `program.md` (warn-only until slimmed), `workspace` core. Source `council` is under its limits; the installed copy is still the pin's |
 | Records | No default session records (owner, 2026-12-08). A change's record is its commits and PR; threads live in Wiki Nest's register (TH-04, TH-05, TH-12, TH-16, TH-17). Write a record only for a decision, durable research or an incident; evidence an environment requires (receipts, run history, private evidence) is still kept where it says (`frugal` `records`, #43) |
 
 ## Open
@@ -29,7 +29,7 @@ Current position only. The full history of this page, up to 2026-12-07, is the [
 | Item | Next |
 | --- | --- |
 | Slim `wiki/program.md` to the current plan | Follow-up in this planning phase; then give it a `fail` limit |
-| Slim the `council` and `workspace` cores under 6 KiB | Follow-up; both are installed skills, so review the change |
+| Slim the `workspace` core under 6 KiB | Follow-up; it is an installed skill, so review the change |
 | rtk and qmd trial | [Plan](../architecture/frugal-tool-trials.md) is proposed; admission is Workbench's catalog decision in Workstation |
 | Workstation's own rules on top of `frugal` | In Workstation: guest skills to short cores, its STATE, its budgets file |
 | Guest named-ref sync after #35/#36 | Open in the guest ([closeout](2026-12-01-workspace-interaction-communication-integration.md)) |
