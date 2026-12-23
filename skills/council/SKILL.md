@@ -1,76 +1,98 @@
 ---
 name: council
 description: >
-  Review-and-remediate loop between files and roles: pin a base and head commit,
-  brief reviewers once, collect findings in a fixed contract (verdict, at most ten
-  evidence-backed findings, JSON between markers), synthesize, record and verify.
-  Use when preparing a review request, merging findings from several reviewers,
-  keeping a review record, or proving a check before saying done. Names
-  council-review and council-remediate for the reviewer and author turns.
-  Supports environments that capture a reviewer's emitted result block (emit mode).
-  Supports named review profiles and multi-reviewer synthesis without requiring a large council for every change.
+  Coordinate independent review and remediation at pinned Git commits. Use when
+  preparing a review request, merging findings from several reviewers, keeping a
+  review record, or proving a check before saying done. Routes explicit reviewer
+  and author turns to council-review and council-remediate. Supports single-lens
+  turns, named profiles, and file or emitted JSON results.
 license: Apache-2.0
 compatibility: Git and a shell; no harness, multiplexer or herdr needed. Moving text between agents is the environment's job.
 ---
 
 # Council
 
-Public, file-based review loop. One author edits; one or more reviewers read a fixed range, each through one lens (optionally under a named **review profile**). Nothing here installs a tool, starts an agent or pushes. Environments (in Workbench, `workbench-*`) may only **tighten** these rules.
+Portable file-based review loop. Environment and project rules may only tighten
+it. Never install, update or configure tools to run a council. This skill itself
+starts no agent and pushes nothing. Neither a parser nor Workbench's proposed F1
+(`wb-flow review`) is assumed installed.
+A guest source pilot may load skill folders from a pinned checkout before U16;
+do not equate source instructions with admission.
 
-The Workbench review flow (F1, `wb-flow review`) is **proposed elsewhere**; this skill doesn't need it and doesn't claim it is installed. A parser for the contract below is likewise not assumed. Guest **source pilots** may load these skill folders from a pinned checkout as task data until U16 installs them.
+## Roles and routing
 
-An optional **review coordinator** (often the same orchestrator on small work) selects profiles, dispatches independent reviews, validates and synthesizes, then requests remediation and rechecks. While coordinating review it does not write production fixes. Do not invent an installed audit role; use these skills when available.
+| Role | Action |
+| --- | --- |
+| Requester / orchestrator / coordinator | Pin range; prepare one briefing; choose profiles and lenses; validate and persist captures (`request`) |
+| Reviewer | Read-only full-range review or recheck through one lens: `council-review` |
+| Author | Verify findings, fix, commit and report new head; never push: `council-remediate` |
+| Synthesizer | Merge findings, preserve minority and contested results (`synthesize`) |
 
-## Roles and files
+The optional coordinator also dispatches independent reviews by the route the
+environment allows, then requests remediation and rechecks; do not write
+production fixes while coordinating or invent an installed audit role.
 
-| Role | Does | Skill |
-| --- | --- | --- |
-| Requester / orchestrator / coordinator | Pins the range, builds the briefing, picks profiles and lenses; may persist captured results | this skill, `request` |
-| Reviewer | Read-only; one lens (one profile turn); emits or writes the result block | `council-review` |
-| Author | Verifies each finding, fixes, commits, never pushes | `council-remediate` |
-| Synthesizer | Merges several reviewers' files; keeps contested/minority findings | this skill, `synthesize` |
-
-Text an agent wrote reaches another agent **through a file**, never typed into its prompt. The prompt that starts a turn is fixed: it names the skill (or a brief that loads skill text from a pinned source), the request file's location and nothing else. Only the owner answers a harness's dialogs.
+Select the mode by task (ask if ambiguous). Load only its reference, plus any
+explicitly required dependency: `request` and `synthesize` also need
+`council-review`'s `review` reference for the markers and result schema.
+Reviewer and author turns require a start line or brief explicitly naming their
+skill and input file; this is an instruction, not harness enforcement. Fixed start prompts name only the skill (or a brief
+loading pinned skill text) and request/input file location. Transfer agent-written
+text by file, never pasted into prompts. Only the owner answers harness dialogs.
 
 ## Findings contract
 
-1. The request fixes a **base** and a **head** commit (full SHAs) and **one lens** per reviewer turn. A branch name alone is not a fixed point.
-2. The result has a **verdict**: `PASS` (no blocker or major) or `CHANGES`.
-3. **At most ten** findings, each with a severity, a file, a line and a reason backed by evidence read in the code. Finding `id`s are unique (`F1`, `F2`, …).
-4. Severities: `blocker`, `major`, `minor`, `nit`.
-5. The machine-readable result is one JSON object between two markers that `council-review` defines (in its `review` reference). The markers never appear in a fixed prompt or a request file, so echoed input can't be mistaken for output.
-6. **Output mode** on the request: `emit` (reviewer prints the block; the environment captures and persists the findings file) or `file` (reviewer writes that path). Workbench's read-only reviewer uses `emit`. Direct `file` remains valid where the environment allows reviewer writes.
-7. Missing, truncated, mismatched or invalid captures are **not** a `PASS`. The environment may record an operational `BLOCKED` or reject; that is outside the JSON `verdict` field.
-8. A **profile** may bind harness, resolved model and provider (when known) separately from the lens. Record actual choices; two model names are not automatically two providers. Optional `profile_id` on the request and result binds the turn.
-
-Lenses: `spec`, `standards`, `correctness`, `security`, `tests`, `lean`, `operability` (environments may add UX/accessibility or dependency/API as extra perspectives). Every review gets **spec, standards and correctness** as separate turns (full range each time); add the rest by risk. Do not collapse the three required lenses into one turn while claiming this contract. Do not require a large multi-agent team for every small change. Two **remediation** rounds is a round budget, not a limit of two lens turns. Overall acceptance needs required checks and all required profiles' outcomes — one PASS does not erase another's unresolved major.
+- Pin base and head to full commit SHAs, not branch names. One lens per turn;
+  each independent reviewer reads the entire range, with the same crafted
+  briefing, never the author's session.
+- Required lenses: `spec`, `standards`, `correctness`, as three separate turns.
+  Add `security`, `tests`, `lean`, `operability` or environment lenses (e.g.
+  UX/accessibility, dependency/API) by risk; no large team required.
+  Two remediation rounds is a round budget, not a cap on lens turns.
+- A profile may bind harness, resolved model and provider separately from lens.
+  Record actual choices; model names do not prove provider diversity.
+  Optional `profile_id` binds request and result.
+- Verdict: `PASS` only with no blocker or major; otherwise `CHANGES`.
+  At most ten findings, unique IDs (`F1`, `F2`, …), severity (`blocker`,
+  `major`, `minor`, `nit`), file, line and reason grounded in code evidence.
+- One JSON object between the markers defined only in `council-review`'s
+  `review` reference. Never put markers in prompts, briefings or request
+  files: echoed input must not be mistaken for output.
+- Request output mode: `emit` prints the block for the environment to validate
+  and persist (Workbench's read-only reviewer); `file` writes the named path
+  only where reviewer writes are allowed.
+- Missing, truncated, mismatched or invalid captures never pass. Reject or
+  report operational `BLOCKED` outside the JSON verdict. Overall acceptance
+  requires checks and all required profiles; one PASS cannot cancel an
+  unresolved major or blocker.
 
 ## Hard rules
 
-- Reviewers are read-only and see a crafted briefing, never the author's session.
-- Every reviewer reviews the whole range through its lens; no one gets a slice.
-- A moved head invalidates the review: a new request, not a continued one. Never overwrite an earlier accepted receipt.
-- Findings artifacts are immutable for the author; dispositions go in a new file.
-- An author's rejection needs evidence; a recheck must re-verify it — no automatic acceptance of a rejection.
-- Retain raw captures, findings, dispositions, synthesis and rechecks as durable evidence (including multi-profile rounds); ordinary cleanup is not prune — see `record` and the environment's retention rules.
-- Public-safe files: `~/…` paths, no hostnames, accounts, emails or live session IDs in portable notes.
-- Name the skill you rely on, with a one-line fallback if it is missing (below). If a required rule source is unavailable, stop.
-- Never install, update or configure tools to run a council.
-- `council-review` and `council-remediate` are **instruction-level** explicit (named by start line or brief). That is not harness enforcement until admitted metadata is proved at install time.
+- A moved head invalidates the review: create a new request, not a continuation.
+  Never overwrite accepted receipts.
+- Authors never edit findings; put dispositions in a new file. Reject a finding
+  only with evidence; recheck the rejection, never accept it automatically.
+- Preserve raw captures, findings, dispositions, synthesis and rechecks,
+  including multi-profile rounds, under environment retention rules (see
+  `record`); ordinary cleanup is not history pruning.
+- Portable files use `~/…` paths, no hostnames, accounts, emails or live session IDs.
+- Name prerequisite skills. If a required rule or contract is unavailable, stop.
 
 | Needs | Fallback if missing |
 | --- | --- |
-| `council-review` | The reviewer follows the contract above from this page alone, read-only, and emits the result block |
-| `council-remediate` | The author verifies each finding, fixes what holds up, and prints the new head |
-| An environment's review flow | Hand the request file to the reviewer by hand; the orchestrator captures or reads the findings file back |
+| `council-review` | Remain read-only; use the pinned review contract if available, otherwise stop and report operational `BLOCKED`: no result block, no invented markers or schema |
+| `council-remediate` | Within authorized scope, verify findings, fix what holds up, commit and print full new head; preserve immutable findings and separate dispositions |
+| Environment review flow | Hand the request file over by hand; requester validates and persists captured findings |
 
 ## Modes
 
 | Mode | Reference | Use |
 | --- | --- | --- |
-| `request` | [request](references/request.md) | Pin the range and build the briefing pack |
+| `request` | [request](references/request.md) | Pin range, brief and validate captured results |
 | `synthesize` | [synthesize](references/synthesize.md) | Merge several findings files |
-| `record` | [record](references/record.md) | Keep the review and its dispositions |
-| `verify` | [verify](references/verify.md) | Run the check and read it before claiming done |
+| `record` | [record](references/record.md) | Retain reviews and dispositions |
+| `verify` | [verify](references/verify.md) | Run and read checks before claiming done |
 
-`review` and `recheck` are `council-review`; `remediate` is `council-remediate`.
+`review` and `recheck` route to `council-review` (use its `review` format for
+both); `remediate` routes to `council-remediate`. Load those skills explicitly
+when named; the same pinned-source fallback applies.
