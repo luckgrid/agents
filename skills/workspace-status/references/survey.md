@@ -1,6 +1,6 @@
 # survey
 
-Collect a read-only picture of one namespace (default: the repository of the current checkout). Apply the base skill's environment-policy preflight before socket commands. Never fetch, sync, create an attachment or repair a checkout during this survey.
+Collect a read-only picture of one namespace (default: the repository of the current checkout). Apply the base skill's environment-policy preflight before socket commands. Outside herdr, do steps 1 and 6 to 8, skip 2 to 5, and follow the base skill's `git-only` reference. Never fetch, sync, create an attachment or repair a checkout during this survey.
 
 ## Collect and reconcile
 

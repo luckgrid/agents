@@ -8,7 +8,7 @@ Load `workspace-status` and its `survey` reference; stop if required rules are m
 
 Number proposed fixes with exact checkout paths, refs/tips, provider IDs, evidence and consequences:
 
-- Missing clone attachment after a complete successful query: `workspace-open`.
+- Inside herdr, missing clone attachment after a complete successful query: `workspace-open`. Outside herdr this and the next finding do not apply.
 - Plain linked checkout: `workspace-worktree` `adopt`, after root/destination and no active users are verified.
 - Requested existing checkout without attachment: `open`; a new topic: `create`, after collision checks.
 - Clean linked checkout no longer needed: `remove`, only with activity, tip-retention and ignored-data checks, and only after durable briefs/findings/receipts live outside that checkout (`retention` reference).
