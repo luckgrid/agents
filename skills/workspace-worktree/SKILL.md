@@ -20,7 +20,7 @@ test "${HERDR_ENV:-}" = 1
 herdr --version   # require 0.9.5 or newer
 ```
 
-**Not inside herdr, or no herdr:** take each command from the base skill's `git-only` reference. Preflight, approvals and refusals in the references below stay the same. Never `--force`.
+**Not inside herdr, or no herdr:** open the base skill's `workspace/references/git-only.md` and take each command from there. Given only this text? Read that file and the reference for your mode from the skills folder first; without them, stop. Preflight, approvals and refusals in the references below stay the same. Never `--force`.
 
 **Inside herdr, but too old, refused or failing:** stop, and report the exact command. Never fall back to plain Git there.
 
