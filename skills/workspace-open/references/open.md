@@ -1,6 +1,6 @@
 # open
 
-Ensure a Herdr attachment exists for the requested clone; no feature checkout is created here. Load the base skill's environment-policy preflight before socket commands.
+Ensure a Herdr attachment exists for the requested clone; no feature checkout is created here. Outside herdr, do steps 1 and 4 and report: there is no attachment to ensure. Load the base skill's environment-policy preflight before socket commands.
 
 ## Steps
 
