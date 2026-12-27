@@ -1,21 +1,20 @@
 # workspace-parallel
 
-**Status:** portable skill; the rule, its commands and its failure modes. No local paths, no harness
-specifics.
+A tree is either what runs or a change being prepared. This module states the policy that keeps several
+hands — sessions, workers, people — from overwriting each other in one tree, and the recipe for
+versioning a tree that is edited constantly but versioned never.
 
-A tree is either the one that runs or a branch being prepared. Every change is made on a branch in its
-own linked worktree off the trunk, reviewed as a diff, merged, and the worktree retired — so parallel
-sessions, workers and people cannot overwrite each other, and every change has something to review.
+It adds no commands of its own: creating, opening and retiring a worktree belongs to
+[workspace-worktree](../workspace-worktree/SKILL.md), and resolving a clone to
+[workspace-open](../workspace-open/SKILL.md). Start with [SKILL.md](SKILL.md) for the policy and the
+recipe.
 
-## What it gives a fleet of agents
+## Credits
 
-- one job, one branch, one worktree, one writer;
-- a diff to review, which is the only honest way to see what a second hand changed;
-- a cheap way to try something without touching what runs;
-- a tree that holds state or secrets versioned safely, with a whitelist instead of `git add -A`.
+Written in Luckgrid's own words. Ideas only; no upstream text copied.
 
-## Files
-
-| File | What it is |
-| --- | --- |
-| `SKILL.md` | the model, the commands, the stateful-tree recipe, the pitfalls |
+| Source | Licence | Version / revision | Ideas taken |
+| --- | --- | --- | --- |
+| Luckgrid `workspace` (this repository) | Apache-2.0 | this branch | The model, and the rule that the trunk is what runs |
+| Luckgrid `workspace-worktree` (this repository) | Apache-2.0 | this branch | That worktree mechanics have one owner; the refusal rules for `branch -d` and `worktree remove` |
+| Session evidence, 26 December 2026 (Luckgrid) | Luckgrid's | one working session | The failure that motivated it: two sessions editing one unversioned tree in the same half hour, and a file removed under another session's feet |

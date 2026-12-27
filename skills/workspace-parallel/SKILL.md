@@ -1,90 +1,80 @@
 ---
 name: workspace-parallel
 description: >
-  Keep every change on a branch in its own linked worktree off the trunk, so
-  parallel hands cannot overwrite each other and every change has a diff to
-  review. Use when a second session, worker or person could touch the same
-  tree, when a change must be reviewed before it lands, or when initialising a
-  tree that is edited but not versioned.
+  The rule that lets several hands work one tree: the trunk is what runs and is
+  never where a change is written; each job gets a branch in its own linked
+  worktree, one writer, a diff to review, then a merge and the worktree retired.
+  Use when a second session, worker or person could touch the same tree, or when
+  a tree that is edited constantly has no version control yet.
 license: Apache-2.0
-compatibility: Git and a shell. Optional herdr for a worktree-manager environment; the plain Commands section applies everywhere.
+compatibility: Git and a shell. The commands belong to the workspace skills; this module states the policy that ties them, and the recipe for versioning a stateful tree.
 ---
 
-# worktree-per-job
+# workspace-parallel
 
-## The model
+Load the `workspace` skill first for the model, environment policy and hard rules.
+**This module adds one policy and one recipe; it does not re-teach the commands.** For the mechanics of
+creating, opening, adopting and retiring a worktree — under whatever manager the environment uses — load the
+`workspace-worktree` skill; to resolve a clone first, load `workspace-open`.
 
-A tree is either **the one that runs** or **a branch being prepared**. The trunk (`main`, or `develop`
-when the repository keeps one) is the latest working state and is never where a change is written. A
-change is made on a branch in a linked worktree, reviewed as a diff, merged, and the worktree retired.
+## The policy
 
-- One worktree per job, **one writer per worktree**. Two worktrees of one repository are fine; two
-  hands in one worktree is the fault this skill prevents.
-- A worktree may be a full copy of the tree, so a trial is cheap: try it there, throw the branch away.
-- The runner or the conductor commits; a worker changes files and reports the diff.
-- When the repository holds a frozen copy that the machine executes (a pinned `live/` copy, an installed
-  binary), the merge alone changes nothing that runs: freeze the new commit, repoint the launcher, and
-  say so in the same breath.
+A tree is either **what runs** or **a change being prepared**. The trunk (`main`, or `develop` when the
+repository keeps one) is what runs, and no change is written there directly.
 
-## Commands
+1. **One job, one branch, one worktree, one writer.** Several worktrees of one repository are fine;
+   two hands in one worktree is the fault this policy prevents.
+2. **The conductor merges; a worker never does.** A worker changes files in its worktree and reports the
+   diff. Whoever holds the role that may land work reviews that diff and merges it — locally when the
+   tree is local, by pull request when it is published.
+3. **What runs is separate from what was merged.** A tree that also feeds a frozen copy (a pinned
+   `live/` directory, an installed binary, a loaded plugin) is not updated by a merge: the copy is
+   refreshed, the launcher repointed, and both said in the same breath.
+4. **A repository without version control gets it before a second hand arrives.** See the recipe below.
+5. **Nothing is forced.** No `--force`, no `worktree remove` that could take another hand's work, no
+   deleting a branch that was never merged. A branch that refuses to be deleted is the check working —
+   it also refuses for reasons other than "not merged" (still checked out, `HEAD` moved, a squash merge),
+   so read the message rather than reaching for `-D`.
 
-```sh
-cd <repo>
-git switch main && git pull --ff-only            # skip the pull for a local-only repository
-git worktree add ../.worktrees/<repo>/<job> -b <job>/<slug>
-# write only inside that folder
-git -C ../.worktrees/<repo>/<job> status --short  # what changed
-git -C ../.worktrees/<repo>/<job> diff            # the review reads this
-git -C <repo> merge --no-ff <job>/<slug>
-git -C <repo> worktree remove ../.worktrees/<repo>/<job>
-git -C <repo> branch -d <job>/<slug>
-```
+## The diff is the point
 
-Pick the base deliberately: `git branch -a` first. `develop` if the repository keeps one, else `main`.
-Never invent a second long-lived branch for one job, and never branch from another job's branch unless
-that job is merged.
+Without it, two hands in one hour leave no trace: one session's edit overwrites another's in the same
+minute; a file one session is mid-way through using is removed by another; nothing records what was
+lost. With a branch each, the second hand gets a conflict to resolve or a merge to read, and a reviewer
+sees exactly one change at a time.
 
-## A tree that holds state or secrets
+## Recipe: versioning a tree that holds state
 
-Some trees are edited constantly and not versioned at all — a harness's own skills and plugins, for
-example. Version them **before** a second hand arrives, with a whitelist rather than `git add -A`:
+Some trees are edited constantly and versioned never — a harness's own skills and plugins being the
+common case. Version them with a **whitelist**, never `git add -A`, because the same directory usually
+holds secrets, session databases and nested checkouts:
 
 ```gitignore
 /*                 # everything is state, secrets or a nested checkout...
 !/.gitignore
-!/skills/          # ...except the two trees that are content
-!/plugins/
+!/<content-dir>/   # ...except the trees that are content
+!/<other-content-dir>/
 __pycache__/
-# a folder that is its own checkout must be named here, or it lands as a gitlink
-<checkout-a>/
-<checkout-b>/
 ```
 
-Then check before the first commit:
+Check before the first commit:
 
 ```sh
-git diff --cached --name-only | wc -l        # a sane count, not the whole directory
+git diff --cached --name-only | wc -l   # a sane count, not the whole directory
 git diff --cached -U0 | grep -nE 'sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|BEGIN .*PRIVATE KEY'
 ```
 
-A local record needs no remote; publishing is a separate decision with its own review.
-
-## What the diff buys
-
-Without it, two hands in one hour leave no trace: one session's edit overwrites another's at the same
-minute, a file one session is mid-way through using is deleted by another, and nothing records what was
-lost. With a branch each, the second hand gets a conflict to resolve, or a merge to read — and the
-reviewer sees exactly one change at a time.
+A local record needs no remote; publishing is a separate decision with its own review. A directory that
+is itself a checkout stages as a gitlink rather than as files — name it in the ignore file, and if it is
+already in the index, `git rm --cached <path>` and commit. Ignoring it alone does not unstage it.
 
 ## Pitfalls
 
-- **A directory with its own `.git` stages as a gitlink, not as files.** `.gitignore` does not remove it
-  once it is in the index; `git rm --cached <path>`, commit, and keep it ignored afterwards.
-- **`git branch -d` refusing is the check working**: it means the branch was never merged. Use `-D` only
-  for a branch you made and abandoned, never one holding someone's work.
-- **`git worktree remove` refuses uncommitted work** — commit to the branch first, then remove.
-- **Never `--force`, never a direct push to the trunk.** A worktree that will not open is a repository
-  fact to report, not an obstacle to force past.
-- **A branch merged while a worker is still in its worktree** leaves the worker on a stale copy; tell it
-  to stop, or wait for it to report before merging.
-- **A worktree is not a backup.** Removing it removes the folder; the branch is what survives.
+- **`worktree remove` refuses uncommitted *and* untracked files, and deletes ignored files without
+  asking.** Commit to the branch, look for ignored leftovers you care about, then remove.
+- **A branch merged while a worker is still in its worktree** leaves that worker on a stale copy; tell it
+  to stop, or wait for it to report, before merging.
+- **A worktree is a checkout sharing the object store, not a copy of the repository** — cheap to make,
+  and not a backup. Removing it removes the folder; the branch is what survives.
+- **A local merge into the trunk is still a trunk write.** It is allowed for the role that lands work,
+  and never for a worker.
