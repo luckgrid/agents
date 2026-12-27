@@ -18,5 +18,7 @@ Each folder is a portable module. Its README introduces the capability; `SKILL.m
 | [workspace-status](../skills/workspace-status/README.md) | Survey workspace and worktree state. |
 | [workspace-worktree](../skills/workspace-worktree/README.md) | Create, adopt, open and retire worktrees. |
 | [workspace-parallel](../skills/workspace-parallel/README.md) | Branch every change into its own worktree, so parallel hands cannot overwrite each other. |
+| [maps](../skills/maps/README.md) | Geocode, POIs, routes, directions and timezones from open data. |
+| [luckgrid-tools](../skills/luckgrid-tools/README.md) | Add, change or review a package in the LuckGrid tools monorepo. |
 
 See [module conventions](skill-modules.md) for authoring and checks.

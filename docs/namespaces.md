@@ -17,3 +17,5 @@ Generated from [namespaces.json](../namespaces.json). Change the registry and re
 | `workbench` | luckgrid/workstation | environment | M1 | source |
 | `site-system` | luckgrid/site-system | project | M7 | source |
 | `workstation` | luckgrid/workstation | project | project | source |
+| `maps` | luckgrid/agents | public | project | source |
+| `luckgrid-tools` | luckgrid/agents | public | project | source |

@@ -14,6 +14,8 @@ pub const NAMESPACES: &[&str] = &[
     "design-system",
     "frugal",
     "triage",
+    "maps",
+    "luckgrid-tools",
 ];
 
 pub static FIELDS: LazyLock<std::collections::HashSet<&'static str>> = LazyLock::new(|| {

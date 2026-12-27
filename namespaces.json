@@ -77,6 +77,20 @@
       "tier": "project",
       "lineage": "project",
       "status": "source"
+    },
+    {
+      "name": "maps",
+      "owner": "luckgrid/agents",
+      "tier": "public",
+      "lineage": "project",
+      "status": "source"
+    },
+    {
+      "name": "luckgrid-tools",
+      "owner": "luckgrid/agents",
+      "tier": "public",
+      "lineage": "project",
+      "status": "source"
     }
   ]
 }

@@ -2,7 +2,7 @@
 import os, pathlib, re, shutil, sys, tempfile, urllib.parse
 
 # Generated from namespaces.json by scripts/namespaces.py.
-NAMESPACES = ("council", "orchestration", "wiki", "workspace", "grill", "design-system", "frugal", "triage")
+NAMESPACES = ("council", "orchestration", "wiki", "workspace", "grill", "design-system", "frugal", "triage", "maps", "luckgrid-tools")
 # The fields the Agent Skills specification lists for SKILL.md's front matter.
 FIELDS = {"name", "description", "license", "compatibility", "metadata", "allowed-tools"}
 NAME_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
