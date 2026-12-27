@@ -17,5 +17,6 @@ Each folder is a portable module. Its README introduces the capability; `SKILL.m
 | [workspace-open](../skills/workspace-open/README.md) | Resolve and open workspaces. |
 | [workspace-status](../skills/workspace-status/README.md) | Survey workspace and worktree state. |
 | [workspace-worktree](../skills/workspace-worktree/README.md) | Create, adopt, open and retire worktrees. |
+| [workspace-parallel](../skills/workspace-parallel/README.md) | Branch every change into its own worktree, so parallel hands cannot overwrite each other. |
 
 See [module conventions](skill-modules.md) for authoring and checks.
